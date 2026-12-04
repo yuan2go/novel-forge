@@ -1,8 +1,10 @@
-"""CONSTRAINT: Real model calls use the existing Provider admission boundary."""
+"""CONSTRAINT: Direct SDK transport is scoped to the local V2 story ledger."""
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
@@ -12,6 +14,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypeVar
+from urllib.request import Request
 from uuid import uuid4
 
 from pydantic import BaseModel, JsonValue
@@ -254,13 +257,51 @@ def _token_count(usage: Mapping[str, object], key: str) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+_LOGGER = logging.getLogger(__name__)
+_STAGE_MODELS = {
+    "story_planning": "NOVEL_FORGE_V2_PLANNER_MODEL",
+    "scene_writing": "NOVEL_FORGE_V2_WRITER_MODEL",
+    "scene_patching": "NOVEL_FORGE_V2_WRITER_MODEL",
+    "scene_rewrite": "NOVEL_FORGE_V2_WRITER_MODEL",
+    "prose_polishing": "NOVEL_FORGE_V2_POLISHER_MODEL",
+    "continuity_audit": "NOVEL_FORGE_V2_AUDITOR_MODEL",
+    "delta_extraction": "NOVEL_FORGE_V2_EXTRACTOR_MODEL",
+    "ledger_delta_extraction": "NOVEL_FORGE_V2_EXTRACTOR_MODEL",
+}
+
+
+def provider_for_stage(stage: str) -> str:
+    planning = os.environ.get("NOVEL_FORGE_PLANNING_PROVIDER", "").strip().lower()
+    general = os.environ.get("NOVEL_FORGE_MODEL_PROVIDER", "").strip().lower()
+    return (planning or general) if stage == "story_planning" else (general or planning)
+
+
+def _model_override(stage: str) -> str:
+    legacy = ("NOVEL_FORGE_PLANNING_MODEL", "NOVEL_FORGE_DRAFT_MODEL")
+    if stage != "story_planning":
+        legacy = tuple(reversed(legacy))
+    keys = (_STAGE_MODELS.get(stage, ""), "NOVEL_FORGE_V2_DEFAULT_MODEL", *legacy)
+    return next(
+        (value for key in keys if (value := os.environ.get(key, "").strip())), ""
+    )
+
+
+def _temperature_supported(provider: str, model: str) -> bool:
+    name = model.lower()
+    return (
+        provider != "codex-cli"
+        and not name.startswith(("deepseek-reasoner", "gpt-5"))
+        and not re.match(r"^o[134](?:-|$)", name)
+    )
+
+
 class ExistingProviderLLMAdapter:
-    """CONSTRAINT: A caller-owned binder must supply an already admitted Provider request."""
+    """CONSTRAINT: Controlled callers supply an admitted request through the existing binder."""
 
     def __init__(
         self,
         provider: ProviderAdapterV2,
-        bind_request: _RequestBinder,
+        bind_request: _RequestBinder | None = None,
         *,
         store: StoryStore | None = None,
         book_id: str | None = None,
@@ -317,6 +358,10 @@ class ExistingProviderLLMAdapter:
         stage: str = "",
     ) -> LLMResponse:
         with self._trace_context() as trace:
+            if self._bind_request is None:
+                return self._invoke_local(
+                    system, user, temperature, json_mode, stage, trace
+                )
             return self._invoke(
                 system,
                 user,
@@ -324,6 +369,162 @@ class ExistingProviderLLMAdapter:
                 json_mode=json_mode,
                 stage=stage,
                 trace=trace,
+            )
+
+    def _send_local(self, payload: dict) -> dict:
+        if self.provider == "openai":
+            transport = self._provider.transport
+            response = transport.client.chat.completions.create(
+                **payload,
+                timeout=transport._generation_timeout(),
+            )
+            return response.model_dump()
+        # COMPATIBILITY: The existing adapter owns the DeepSeek credential, HTTPS opener and timeout.
+        request = Request(
+            "https://api.deepseek.com/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + self._provider._api_key,
+                "Content-Type": "application/json",
+            },
+        )
+        with self._provider._transport(request, timeout=30.0) as response:
+            return json.loads(response.read(16_000_001))
+
+    def _invoke_local(
+        self,
+        system: str,
+        user: str,
+        temperature: float,
+        json_mode: bool,
+        stage: str,
+        trace: _CallTrace | None,
+    ) -> LLMResponse:
+        from novel_forge.infrastructure.environment import RuntimeEnvironment
+        from novel_forge.modules.command_kernel.dispatch_control import (
+            process_dispatch_suspended,
+        )
+
+        environment = RuntimeEnvironment.parse(
+            os.environ.get("NOVEL_FORGE_ENVIRONMENT", "development")
+        )
+        if environment.controlled or trace is None:
+            raise ValueError(
+                "Direct V2 model calls require a local environment and a book/chapter trace"
+            )
+        if process_dispatch_suspended():
+            raise ProviderCompletionError("dispatch_paused")
+        if self.provider not in {"openai", "deepseek"}:
+            raise ValueError(
+                "Direct completion requires OpenAI or DeepSeek; CLI providers use the admitted binder"
+            )
+        model = _model_override(stage)
+        if not model and self.provider == "deepseek":
+            from novel_forge.modules.production_execution.routing_catalog import (
+                deepseek_candidates,
+            )
+
+            model = deepseek_candidates(available=True)[0].model
+        if not model:
+            raise ValueError(
+                "Configure a V2 stage model or NOVEL_FORGE_V2_DEFAULT_MODEL"
+            )
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_completion_tokens": 8192,
+        }
+        if self.provider == "deepseek":
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
+            payload["thinking"] = {
+                "type": "enabled"
+                if model.startswith("deepseek-reasoner")
+                else "disabled"
+            }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        temperature_applied = _temperature_supported(self.provider, model)
+        if temperature_applied:
+            payload["temperature"] = temperature
+        else:
+            _LOGGER.warning("V2 omits temperature for reasoning model %s", model)
+        trace.model = model
+        evidence: dict[str, JsonValue] = {
+            "requested_model": model,
+            "temperature_applied": temperature_applied,
+            "temperature_status": "forwarded"
+            if temperature_applied
+            else "omitted_reasoning_backend",
+            "transport": "v2_local_chat_completion",
+            "payload_sha256": text_digest(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            ),
+            "system_sha256": text_digest(system),
+            "user_sha256": text_digest(user),
+        }
+        trace.store.record_llm_trace(
+            trace.book_id,
+            trace.chapter_no,
+            trace_id=trace.trace_id,
+            span_id="intent",
+            stage=stage or "completion",
+            provider=self.provider,
+            model=model,
+            evidence={**trace.metadata, **evidence, "status": "prepared"},
+        )
+        response = None
+        started = perf_counter()
+        try:
+            evidence["request_sent"] = None
+            data = self._send_local(payload)
+            evidence.update(
+                {"request_sent": True, "provider_request_id": data.get("id")}
+            )
+            usage = data.get("usage") or {}
+            evidence.update(
+                {
+                    "prompt_tokens": _token_count(usage, "prompt_tokens"),
+                    "completion_tokens": _token_count(usage, "completion_tokens"),
+                }
+            )
+            choice = data["choices"][0]
+            text = choice["message"].get("content")
+            if (
+                choice.get("finish_reason") != "stop"
+                or not isinstance(text, str)
+                or not text.strip()
+            ):
+                raise ProviderCompletionError("incomplete_output")
+            response = LLMResponse(
+                text,
+                str(data.get("model") or model),
+                evidence["prompt_tokens"],
+                evidence["completion_tokens"],
+                (perf_counter() - started) * 1000,
+            )
+            return response
+        except Exception as error:
+            evidence["error_type"] = type(error).__name__
+            evidence["latency_ms"] = (perf_counter() - started) * 1000
+            evidence["reconciliation_required"] = evidence["request_sent"] is None
+            if isinstance(error, ProviderCompletionError):
+                evidence["outcome"] = error.outcome
+                raise
+            raise ProviderCompletionError("transport_or_response_unknown") from error
+        finally:
+            trace.record_call(
+                system,
+                user,
+                temperature=temperature,
+                json_mode=json_mode,
+                stage=stage,
+                provider=self.provider,
+                response=response,
+                evidence=evidence,
             )
 
     def _invoke(
@@ -360,6 +561,17 @@ class ExistingProviderLLMAdapter:
                     "requested_model": request.model,
                 }
             )
+            routed = _model_override(stage)
+            if routed and routed != request.model:
+                raise ValueError(
+                    "The admitted request does not match the configured V2 stage model"
+                )
+            if self.provider in {"codex-cli", "openai", "deepseek"}:
+                evidence["temperature_status"] = "unavailable_in_admitted_transport"
+                _LOGGER.warning(
+                    "Admitted Provider transport %s does not expose V2 temperature",
+                    self.provider,
+                )
             if request.provider != self.provider:
                 raise ValueError(
                     "The bound Provider request targets a different adapter"

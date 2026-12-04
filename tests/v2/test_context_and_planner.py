@@ -432,3 +432,84 @@ def test_provider_adapter_can_record_each_standalone_call_for_a_bound_chapter(st
                 "责编", "三", temperature=0.45, json_mode=True, stage="story_planning"
             )
     assert len(fake.calls) == len(stored_spans(store, "call")) == 2
+
+
+@pytest.mark.parametrize(
+    ("stage", "env_key"),
+    [
+        ("story_planning", "NOVEL_FORGE_V2_PLANNER_MODEL"),
+        ("scene_writing", "NOVEL_FORGE_V2_WRITER_MODEL"),
+        ("scene_patching", "NOVEL_FORGE_V2_WRITER_MODEL"),
+        ("prose_polishing", "NOVEL_FORGE_V2_POLISHER_MODEL"),
+        ("continuity_audit", "NOVEL_FORGE_V2_AUDITOR_MODEL"),
+        ("delta_extraction", "NOVEL_FORGE_V2_EXTRACTOR_MODEL"),
+    ],
+)
+def test_local_sdk_forwards_both_wire_options_and_stage_model(
+    monkeypatch, store, stage, env_key
+):
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "development")
+    monkeypatch.delenv("NOVEL_FORGE_NO_MODEL_DISPATCH", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_V2_DEFAULT_MODEL", "shared-fixture")
+    monkeypatch.setenv(env_key, "stage-fixture")
+    sent = []
+    adapter = _local_sdk_fixture(store, sent)
+    result = adapter.complete(
+        "JSON", "user", temperature=0.45, json_mode=True, stage=stage
+    )
+    assert result.model == "stage-fixture"
+    (request,) = sent
+    assert request["model"] == "stage-fixture"
+    assert request["temperature"] == 0.45
+    assert request["response_format"] == {"type": "json_object"}
+    assert request["timeout"] == "repository-timeout"
+    assert stored_spans(store, "call")[0].evidence["temperature_applied"] is True
+
+
+def _local_sdk_fixture(store, sent):
+    def create(**request):
+        assert stored_spans(store, "intent")
+        sent.append(request)
+        return SimpleNamespace(
+            model_dump=lambda: {
+                "model": request["model"],
+                "id": "fixture-response",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+                "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
+            }
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    provider = SimpleNamespace(
+        provider="openai",
+        transport=SimpleNamespace(
+            client=client,
+            _generation_timeout=lambda: "repository-timeout",
+        ),
+    )
+    return ExistingProviderLLMAdapter(provider, store=store, book_id=BOOK, chapter_no=1)
+
+
+def test_reasoning_model_omits_temperature_and_records_reason(
+    monkeypatch, store, caplog
+):
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "development")
+    monkeypatch.delenv("NOVEL_FORGE_NO_MODEL_DISPATCH", raising=False)
+    monkeypatch.delenv("NOVEL_FORGE_V2_PLANNER_MODEL", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_V2_DEFAULT_MODEL", "gpt-5-fixture")
+    monkeypatch.setenv("NOVEL_FORGE_PLANNING_MODEL", "legacy-model")
+    sent = []
+    adapter = _local_sdk_fixture(store, sent)
+    adapter.complete("system", "user", temperature=0.45, stage="story_planning")
+    assert sent[0]["model"] == "gpt-5-fixture"
+    assert "temperature" not in sent[0] and "response_format" not in sent[0]
+    assert "omits temperature" in caplog.text
+    assert (
+        stored_spans(store, "call")[0].evidence["temperature_status"]
+        == "omitted_reasoning_backend"
+    )
+    monkeypatch.delenv("NOVEL_FORGE_V2_DEFAULT_MODEL")
+    adapter.complete("system", "user", temperature=0.3, stage="story_planning")
+    assert sent[1]["model"] == "legacy-model" and sent[1]["temperature"] == 0.3
