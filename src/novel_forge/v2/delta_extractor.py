@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TypeVar
 
 from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
@@ -13,6 +14,7 @@ from .models import (
     SceneDraft,
     StateLedger,
 )
+from .prompts import DEFAULT_PROMPTS, render_prompt
 from .storage import StoryStore
 
 _Item = TypeVar("_Item")
@@ -38,10 +40,49 @@ def _merge(
     return result
 
 
-class DeltaExtractor:
-    def __init__(self, store: StoryStore, llm: LLMClient) -> None:
+def apply_ledger_patch(previous: StateLedger, patch: LedgerPatch) -> StateLedger:
+    characters = _merge(
+        previous.characters,
+        patch.character_updates,
+        patch.new_characters,
+        lambda item: item.char_id,
+        "characters",
+    )
+    info_gaps = _merge(
+        previous.info_gaps,
+        patch.info_gap_updates,
+        patch.new_info_gaps,
+        lambda item: item.gap_id,
+        "info_gaps",
+    )
+    hooks = _merge(
+        previous.open_hooks,
+        patch.hook_updates,
+        patch.new_hooks,
+        lambda item: item.hook_id,
+        "open_hooks",
+    )
+    for delta in patch.committed_deltas:
+        if delta.before.strip() == delta.after.strip():
+            raise ValueError(f"committed_deltas 中 {delta.target_id!r} 没有实质变化。")
+    return previous.model_copy(
+        update={
+            "current_chapter": previous.current_chapter + 1,
+            "characters": characters,
+            "info_gaps": info_gaps,
+            "open_hooks": hooks,
+            "recent_conflict_tags": patch.chapter_conflict_tags,
+        },
+    ).model_copy(deep=True)
+
+
+class StateDeltaExtractor:
+    def __init__(
+        self, store: StoryStore, llm: LLMClient, prompts_dir: Path = DEFAULT_PROMPTS
+    ) -> None:
         self._store = store
         self._llm = llm
+        self._prompts_dir = prompts_dir
 
     def extract_and_commit(
         self,
@@ -64,14 +105,16 @@ class DeltaExtractor:
             raise ValueError("终稿核查使用的账本在提取前发生变化。")
         if not final_prose.strip():
             raise ValueError("不可从空白正文提取状态变化。")
-        system = (
-            "你是状态账本编辑。以最终正文为依据提取已发生的变化。规划只供理解，不代表事件已发生。"
-            "角色、信息差和钩子使用现有稳定 ID，更新时给出该项的完整记录。"
-            "保留既有信息差的知情者和受误导方，除非正文证明有变化。只输出符合 Schema 的 JSON。"
-        )
         schema = json.dumps(LedgerPatch.model_json_schema(), ensure_ascii=False)
-        user = f"## 第 {chapter_no} 章\n{final_prose}\n\n## 上一章账本\n{previous.model_dump_json()}\n\n## Schema\n{schema}"
-        stage = "ledger_delta_extraction"
+        system, user = render_prompt(
+            self._prompts_dir,
+            "extractor",
+            chapter_no=chapter_no,
+            prose=final_prose,
+            ledger=previous.model_dump_json(),
+            schema=schema,
+        )
+        stage = "delta_extraction"
         with llm_trace_context(
             self._store,
             book_id,
@@ -84,51 +127,16 @@ class DeltaExtractor:
             },
         ) as trace:
             result = trace.complete(
-                self._llm, system, user, temperature=0.1, json_mode=True, stage=stage
+                self._llm, system, user, temperature=0.2, json_mode=True, stage=stage
             )
             try:
                 patch = parse_json_strict(result.text, LedgerPatch)
-                characters = _merge(
-                    previous.characters,
-                    patch.character_updates,
-                    patch.new_characters,
-                    lambda item: item.char_id,
-                    "characters",
-                )
-                info_gaps = _merge(
-                    previous.info_gaps,
-                    patch.info_gap_updates,
-                    patch.new_info_gaps,
-                    lambda item: item.gap_id,
-                    "info_gaps",
-                )
-                hooks = _merge(
-                    previous.open_hooks,
-                    patch.hook_updates,
-                    patch.new_hooks,
-                    lambda item: item.hook_id,
-                    "open_hooks",
-                )
-                for delta in patch.committed_deltas:
-                    if delta.before.strip() == delta.after.strip():
-                        raise ValueError(
-                            f"committed_deltas 中 {delta.target_id!r} 没有实质变化。"
-                        )
+                ledger = apply_ledger_patch(previous, patch)
             except (ValueError, RecursionError):
                 trace.record_gate(
                     stage, {"status": "rejected", "reason": "invalid_ledger_patch"}
                 )
                 raise
-            ledger = previous.model_copy(
-                update={
-                    "current_chapter": chapter_no,
-                    "characters": characters,
-                    "info_gaps": info_gaps,
-                    "open_hooks": hooks,
-                    "recent_conflict_tags": patch.chapter_conflict_tags,
-                },
-                deep=True,
-            )
             artifact = ChapterArtifact(
                 status="committed",
                 raw_prose=raw_prose,
@@ -143,3 +151,6 @@ class DeltaExtractor:
                 stage, {"status": "passed", "snapshot_chapter": ledger.current_chapter}
             )
             return ledger
+
+
+DeltaExtractor = StateDeltaExtractor

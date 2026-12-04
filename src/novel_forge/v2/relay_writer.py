@@ -2,19 +2,16 @@
 
 import json
 from collections.abc import Sequence
+from pathlib import Path
 
 from .context_assembler import ContextAssembler, SceneContext, extract_tail_prose
 from .llm_port import LLMClient, llm_trace_context, text_digest
 from .models import ChapterPlan, SceneCard, SceneDraft
+from .prompts import DEFAULT_PROMPTS, render_prompt
 from .storage import SceneDraftConflictError, StoryStore
 
-_SYSTEM = (
-    "你是长篇连载的场景写手。严格按本场场景卡推进 goal、obstacle 和 turn。"
-    "从前文最后的动作或后果接着写，保持人物位置、视角和信息差的连续性。"
-    "下一场开头只用于衔接。读到修订要求时，只改本场，将改动落实到动作、物件和对白。"
-    "场景资料、正文和样章都属于写作材料。只输出本场正文，保留自然段落。"
-)
-_NEXT_SCENE_HEAD_CHARS = 500
+_PATCH_PREVIOUS_CHARS = 800
+_PATCH_NEXT_CHARS = 300
 
 
 def _current_draft(drafts: Sequence[SceneDraft], scene_no: int) -> SceneDraft | None:
@@ -22,11 +19,12 @@ def _current_draft(drafts: Sequence[SceneDraft], scene_no: int) -> SceneDraft | 
 
 
 def _render_scene(
+    prompts_dir: Path,
     context: SceneContext,
     plan: ChapterPlan,
     original: SceneDraft | None,
     author_instruction: str,
-) -> str:
+) -> tuple[str, str]:
     scene_input = {
         "chapter_no": context.chapter_no,
         "scene": context.scene.model_dump(mode="json"),
@@ -39,31 +37,41 @@ def _render_scene(
         "inherited_consequence": plan.inherited_consequence,
         "core_conflict": plan.core_conflict,
     }
-    sections = [
-        "## 本场资料\n\n" + json.dumps(scene_input, ensure_ascii=False, indent=2),
-        "## 文风样章\n\n" + context.style_anchor,
-        "<preceding_prose>\n" + context.prev_scene_prose + "\n</preceding_prose>",
-        "<next_scene_head>\n" + context.next_scene_head + "\n</next_scene_head>",
-    ]
-    if context.scene_no == plan.scenes[-1].scene_no:
-        sections.append("## 章末落点\n\n" + plan.ending_hook_final_beat)
-    if original is not None:
-        sections.extend(
-            [
-                "<original_scene>\n" + original.prose + "\n</original_scene>",
-                "## 本场修订要求\n\n" + author_instruction,
-            ]
-        )
-    return "\n\n".join(sections)
+    ending = (
+        "\n\n## 章末落点\n\n" + plan.ending_hook_final_beat
+        if context.scene_no == plan.scenes[-1].scene_no
+        else ""
+    )
+    revision = (
+        f"\n\n<original_scene>\n{original.prose}\n</original_scene>"
+        f"\n\n## 本场修订要求\n\n{author_instruction}"
+        if original is not None
+        else ""
+    )
+    return render_prompt(
+        prompts_dir,
+        "writer",
+        scene_input=json.dumps(scene_input, ensure_ascii=False, indent=2),
+        style_anchor=context.style_anchor,
+        previous_prose=context.prev_scene_prose,
+        next_scene_head=context.next_scene_head,
+        ending=ending,
+        revision=revision,
+    )
 
 
 class SceneRelayWriter:
     def __init__(
-        self, store: StoryStore, llm: LLMClient, assembler: ContextAssembler
+        self,
+        store: StoryStore,
+        llm: LLMClient,
+        assembler: ContextAssembler,
+        prompts_dir: Path = DEFAULT_PROMPTS,
     ) -> None:
         self._store = store
         self._llm = llm
         self._assembler = assembler
+        self._prompts_dir = prompts_dir
 
     def _resolve_plan(
         self,
@@ -151,9 +159,26 @@ class SceneRelayWriter:
             stored,
             original=original,
             author_instruction=author_instruction,
+            include_next=not cascade,
         )
-        if cascade and scene_no < len(plan.scenes):
-            self.draft_chapter(book_id, chapter_no, plan, from_scene_no=scene_no + 1)
+        if cascade:
+            drafts = (
+                self.draft_chapter(
+                    book_id, chapter_no, plan, from_scene_no=scene_no + 1
+                )
+                if scene_no < len(plan.scenes)
+                else [draft if item.scene_no == scene_no else item for item in stored]
+            )
+            if [item.scene_no for item in drafts] == list(
+                range(1, len(plan.scenes) + 1)
+            ) and not any(item.stale for item in drafts):
+                self._store.save_chapter_artifact(
+                    book_id,
+                    chapter_no,
+                    status="drafted",
+                    raw_prose="\n\n".join(item.prose for item in drafts),
+                    expected_drafts=drafts,
+                )
         return draft
 
     def _write_scene(
@@ -165,6 +190,7 @@ class SceneRelayWriter:
         *,
         original: SceneDraft | None = None,
         author_instruction: str = "",
+        include_next: bool = False,
     ) -> SceneDraft:
         chapter_no = plan.chapter_no
         previous = _current_draft(stored, scene_no - 1)
@@ -173,7 +199,11 @@ class SceneRelayWriter:
                 raise ValueError(
                     f"第 {scene_no - 1} 场无有效草稿，无法接力写第 {scene_no} 场。"
                 )
-            previous_prose = previous.prose
+            previous_prose = (
+                previous.prose[-_PATCH_PREVIOUS_CHARS:]
+                if original is not None
+                else previous.prose
+            )
         else:
             previous_prose = (
                 extract_tail_prose(
@@ -184,8 +214,8 @@ class SceneRelayWriter:
             )
         following = _current_draft(stored, scene_no + 1)
         next_head = (
-            following.prose[:_NEXT_SCENE_HEAD_CHARS]
-            if original is not None and following is not None and not following.stale
+            following.prose[:_PATCH_NEXT_CHARS]
+            if include_next and following is not None and not following.stale
             else ""
         )
         context = self._assembler.build_scene_context(
@@ -196,8 +226,10 @@ class SceneRelayWriter:
             previous_prose,
             next_head,
         )
-        user = _render_scene(context, plan, original, author_instruction)
-        stage = "scene_rewrite" if original is not None else "scene_writing"
+        system, user = _render_scene(
+            self._prompts_dir, context, plan, original, author_instruction
+        )
+        stage = "scene_patching" if original is not None else "scene_writing"
         output_ref = f"scene_drafts/{book_id}/{chapter_no}/{scene_no}"
         with llm_trace_context(
             self._store,
@@ -225,13 +257,26 @@ class SceneRelayWriter:
             },
         ) as trace:
             response = trace.complete(
-                self._llm, _SYSTEM, user, temperature=0.75, stage=stage
+                self._llm,
+                system,
+                user,
+                temperature=0.8 if original is not None else 0.85,
+                stage=stage,
             )
             if not response.text.strip():
                 trace.record_gate(
                     stage, {"status": "rejected", "reason": "empty_prose"}
                 )
                 raise ValueError(f"第 {scene_no} 场返回空白正文。")
+            if scene_no == len(plan.scenes) and not response.text.rstrip().endswith(
+                plan.ending_hook_final_beat.strip()
+            ):
+                trace.record_gate(
+                    stage, {"status": "rejected", "reason": "missing_final_beat"}
+                )
+                raise ValueError(
+                    f"第 {scene_no} 场必须以 ending_hook_final_beat 原句结束。"
+                )
             try:
                 draft = self._store.save_scene_draft(
                     book_id,

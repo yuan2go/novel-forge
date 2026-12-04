@@ -129,7 +129,8 @@ class StoryStore(Protocol):
 
 
 _MIRROR_NAME = re.compile(
-    r"ch([0-9]{2,})_(ledger\.json|plan\.json|raw\.md|polished\.md)"
+    r"(?:ch([0-9]{2,})_(?:ledger\.json|plan\.json|raw\.md|polished\.md|final\.md)"
+    r"|ledger_ch([0-9]{2,})\.json)"
 )
 _BOOK_LOCK_NAMESPACE = 0x4E465632
 _SCHEMA_LOCK_NAMESPACE = 0x4E465633
@@ -367,7 +368,12 @@ class _WorkspaceStoryStore(ABC):
         if directory is None:
             return
         for suffix, content in mirrors.items():
-            path = directory / f"ch{chapter_no:02d}_{suffix}"
+            filename = (
+                f"ledger_ch{chapter_no:02d}.json"
+                if suffix == "committed_ledger"
+                else f"ch{chapter_no:02d}_{suffix}"
+            )
+            path = directory / filename
             if content is None:
                 path.unlink(missing_ok=True)
             else:
@@ -381,6 +387,7 @@ class _WorkspaceStoryStore(ABC):
         revision: _PlanRevision | None,
         artifact: ChapterArtifact | None,
     ) -> None:
+        committed = artifact is not None and artifact.status == "committed"
         self._publish(
             directory,
             chapter_no,
@@ -389,6 +396,8 @@ class _WorkspaceStoryStore(ABC):
                 "plan.json": _json_mirror(revision.plan if revision else None),
                 "raw.md": artifact.raw_prose if artifact else None,
                 "polished.md": artifact.polished_prose if artifact else None,
+                "final.md": artifact.polished_prose if committed else None,
+                "committed_ledger": _json_mirror(ledger) if committed else None,
             },
         )
 
@@ -397,7 +406,7 @@ class _WorkspaceStoryStore(ABC):
         if directory is not None and directory.is_dir():
             for path in directory.iterdir():
                 match = _MIRROR_NAME.fullmatch(path.name)
-                if match is not None and int(match[1]) > chapter_no:
+                if match is not None and int(match[1] or match[2]) > chapter_no:
                     path.unlink(missing_ok=True)
 
     @staticmethod
@@ -654,6 +663,8 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                     "ledger.json": _json_mirror(snapshot),
                     "raw.md": record.raw_prose,
                     "polished.md": record.polished_prose,
+                    "final.md": record.polished_prose,
+                    "committed_ledger": _json_mirror(snapshot),
                 },
             )
 
@@ -1183,6 +1194,8 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                     "ledger.json": _json_mirror(ledger),
                     "raw.md": artifact.raw_prose,
                     "polished.md": artifact.polished_prose,
+                    "final.md": artifact.polished_prose,
+                    "committed_ledger": _json_mirror(ledger),
                 },
             )
 

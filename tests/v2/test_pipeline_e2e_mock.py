@@ -90,11 +90,15 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(tm
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": [plan_for(n).model_dump_json() for n in (1, 2, 3)],
-            "scene_writing": [f"接力正文 {n}。" for n in range(10)],
-            "scene_rewrite": "改写后，船工藏起铜锁。",
+            "scene_writing": [
+                f"接力正文 {n}。"
+                + (plan_for(1).ending_hook_final_beat if n in {2, 5, 6, 9} else "")
+                for n in range(10)
+            ],
+            "scene_patching": "改写后，船工藏起铜锁。",
             "prose_polishing": [chapter_one, "锁眼留着盐霜。", "推起闸板的是守门人。"],
             "continuity_audit": [json.dumps(audit), '{"issues":[]}', '{"issues":[]}'],
-            "ledger_delta_extraction": [
+            "delta_extraction": [
                 LedgerPatch(
                     new_info_gaps=[gap], chapter_conflict_tags=["变化-1"]
                 ).model_dump_json(),
