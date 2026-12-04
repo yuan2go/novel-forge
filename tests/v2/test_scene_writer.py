@@ -1,0 +1,290 @@
+from pathlib import Path
+
+import pytest
+
+from novel_forge.v2 import InMemoryStoryStore, SceneRelayWriter
+from novel_forge.v2.context_assembler import ContextAssembler
+from novel_forge.v2.delta_extractor import DeltaExtractor
+from novel_forge.v2.dual_editor import ContinuityAuditor, ProsePolisher
+from novel_forge.v2.llm_port import FakeLLMClient
+from novel_forge.v2.models import (
+    AuditIssue,
+    ChapterPlan,
+    InformationGap,
+    LedgerPatch,
+    SceneCard,
+    StateLedger,
+)
+from novel_forge.v2.storage import SceneDraftConflictError
+
+BOOK = "旧渡口"
+CHAPTER = 2
+STYLE_ANCHOR = (
+    Path(__file__).resolve().parents[2] / "config" / "v2_lean" / "style_anchor.md"
+)
+
+
+@pytest.fixture
+def store(tmp_path):
+    store = InMemoryStoryStore(tmp_path / "workspace")
+    store.save_ledger_snapshot(
+        StateLedger(
+            book_id=BOOK,
+            current_chapter=1,
+            world_rules_summary="闸门只在白天打开。",
+            volume_arc_goal="接回河对岸的船工。",
+        )
+    )
+    store.save_plan(
+        BOOK,
+        ChapterPlan(
+            chapter_no=CHAPTER,
+            title_candidate="绕桩",
+            inherited_consequence="上一章冲下来的木桩封死了渡船的去路。",
+            core_conflict="抢在涨潮前挪开木桩",
+            conflict_tags=["争抢时间"],
+            scenes=[
+                SceneCard(
+                    scene_no=number,
+                    location="渡口",
+                    cast_ids=[],
+                    goal=f"完成第 {number} 场的搬运",
+                    obstacle="水流卷紧了缆绳",
+                    turn="石桩下面露出一截铁链",
+                    concrete_details=["一把短钩"],
+                    exit_state="铁链上浮",
+                )
+                for number in range(1, 5)
+            ],
+            planned_deltas=[],
+            ending_hook_type="动作",
+            ending_hook_final_beat="铁链另一头拖出了一只空箱。",
+        ),
+    )
+    return store
+
+
+def writer(store, fake):
+    return SceneRelayWriter(store, fake, ContextAssembler(store))
+
+
+def seed_drafts(store):
+    return [
+        store.save_scene_draft(BOOK, CHAPTER, scene_no, f"第 {scene_no} 场原文")
+        for scene_no in range(1, 5)
+    ]
+
+
+def test_relay_reads_previous_working_chapter_and_passes_exact_scene_prose(store):
+    chapter_tail = "　石桩旁有两只湿脚印。\n"
+    store.save_chapter_artifact(
+        BOOK,
+        1,
+        status="drafted",
+        raw_prose="上一段的文字" * 450 + "\n" + chapter_tail,
+    )
+    prose = [
+        "　他提起铁钩。\n\n“先别走。”\r\n",
+        "船工系紧缆绳。",
+        "绳扣落进水里。",
+        "河面上浮起了空箱。",
+    ]
+    fake = FakeLLMClient(prose)
+    result = writer(store, fake).relay_chapter(BOOK, CHAPTER)
+
+    assert [draft.prose for draft in result] == prose
+    assert [draft.version for draft in result] == [1, 1, 1, 1]
+    assert all(not draft.stale for draft in result)
+    assert store.get_scene_drafts(BOOK, CHAPTER) == result
+    for call, previous in zip(fake.calls, [chapter_tail, *prose[:-1]], strict=True):
+        _, prompt, _, json_mode, stage = call
+        assert f"<preceding_prose>\n{previous}\n</preceding_prose>" in prompt
+        assert (json_mode, stage) == (False, "scene_writing")
+    assert "上一段的文字" not in fake.calls[0][1]
+    assert STYLE_ANCHOR.read_text(encoding="utf-8") in fake.calls[0][1]
+    assert "铁链另一头拖出了一只空箱。" in fake.calls[-1][1]
+    calls = [record for (_, span), record in store._traces.items() if span == "call"]
+    assert [record.evidence["scene_no"] for record in calls] == [1, 2, 3, 4]
+
+
+def test_patch_changes_only_target_and_invalidates_later_latest_versions(store):
+    originals = seed_drafts(store)
+    latest_third = store.save_scene_draft(BOOK, CHAPTER, 3, "第三场的新开头")
+    other_chapter = store.save_scene_draft(BOOK, CHAPTER + 1, 1, "下章正文")
+    plan = store.get_latest_plan(BOOK, CHAPTER)
+    updated = plan.scenes[1].model_copy(update={"turn": "铁链断在水下"})
+    fake = FakeLLMClient(responses_by_stage={"scene_rewrite": "船工抖开断链。"})
+    rewritten = writer(store, fake).patch_scene(
+        BOOK,
+        CHAPTER,
+        2,
+        "删掉本场的重复动作。",
+        updated_scene_card=updated,
+    )
+
+    assert (
+        rewritten.scene_no,
+        rewritten.prose,
+        rewritten.version,
+        rewritten.stale,
+    ) == (
+        2,
+        "船工抖开断链。",
+        2,
+        False,
+    )
+    assert len(fake.calls) == 1
+    _, user, _, _, stage = fake.calls[0]
+    assert stage == "scene_rewrite"
+    assert originals[0].prose in user and originals[1].prose in user
+    assert latest_third.prose in user and "删掉本场的重复动作。" in user
+    assert "铁链断在水下" in user
+    assert store.get_latest_plan(BOOK, CHAPTER) == plan
+    assert store.get_scene_draft(BOOK, CHAPTER, 2, version=1) == originals[1]
+    assert store.get_scene_draft(BOOK, CHAPTER, 3, version=1) == originals[2]
+    assert store.get_scene_drafts(BOOK, CHAPTER) == [
+        originals[0],
+        rewritten,
+        latest_third.model_copy(update={"stale": True}),
+        originals[3].model_copy(update={"stale": True}),
+    ]
+    assert store.get_scene_drafts(BOOK, CHAPTER + 1) == [other_chapter]
+
+    resume = FakeLLMClient(["接上断链的新第三场。", "接上第三场的新第四场。"])
+    resumed = writer(store, resume).relay_chapter(BOOK, CHAPTER, from_scene_no=3)
+    assert resumed[:2] == [originals[0], rewritten]
+    assert rewritten.prose in resume.calls[0][1]
+    assert resumed[2].prose in resume.calls[1][1]
+    assert [draft.version for draft in resumed] == [1, 2, 3, 2]
+    assert all(not draft.stale for draft in resumed)
+
+
+def test_failed_scene_can_resume_after_last_durable_revision(store):
+    fake = FakeLLMClient(["写好的第一场。", " \n "])
+    with pytest.raises(ValueError, match="第 2 场返回空白"):
+        writer(store, fake).relay_chapter(BOOK, CHAPTER)
+    prefix = store.get_scene_drafts(BOOK, CHAPTER)
+    assert [draft.prose for draft in prefix] == ["写好的第一场。"]
+
+    resume = FakeLLMClient(["第二场补齐了。", "第三场继续。", "第四场收束。"])
+    resumed = writer(store, resume).relay_chapter(BOOK, CHAPTER, from_scene_no=2)
+    assert resumed[0] == prefix[0]
+    assert prefix[0].prose in resume.calls[0][1]
+    assert [draft.version for draft in resumed] == [1, 1, 1, 1]
+
+
+def test_empty_patch_does_not_change_any_existing_draft(store):
+    original = seed_drafts(store)
+    fake = FakeLLMClient(["  \n"])
+    with pytest.raises(ValueError, match="返回空白"):
+        writer(store, fake).patch_scene(BOOK, CHAPTER, 2)
+    assert store.get_scene_drafts(BOOK, CHAPTER) == original
+    assert store.get_scene_draft(BOOK, CHAPTER, 2, version=2) is None
+
+
+def test_patch_rejects_a_response_based_on_a_concurrently_replaced_predecessor(store):
+    original = seed_drafts(store)
+
+    class ConcurrentFake(FakeLLMClient):
+        def complete(self, *args, **kwargs):
+            response = super().complete(*args, **kwargs)
+            store.save_scene_draft(
+                BOOK, CHAPTER, 1, "并发重写的第一场。", invalidate_following=True
+            )
+            return response
+
+    fake = ConcurrentFake(["依据旧前场写出的第二场。"])
+    with pytest.raises(SceneDraftConflictError, match="草稿已变化"):
+        writer(store, fake).patch_scene(BOOK, CHAPTER, 2)
+    assert len(fake.calls) == 1
+    assert store.get_scene_draft(BOOK, CHAPTER, 2, version=2) is None
+    assert store.get_scene_drafts(BOOK, CHAPTER)[1:] == [
+        draft.model_copy(update={"stale": True}) for draft in original[1:]
+    ]
+    assert any(
+        record.evidence.get("reason") == "draft_context_changed"
+        for record in store._traces.values()
+    )
+
+
+def test_patch_with_stale_predecessor_stops_before_calling_llm(store):
+    seed_drafts(store)
+    store.mark_scenes_stale(BOOK, CHAPTER, from_scene_no=2)
+    fake = FakeLLMClient(["不会被调用"])
+    with pytest.raises(ValueError, match="第 2 场无有效草稿"):
+        writer(store, fake).patch_scene(BOOK, CHAPTER, 3)
+    assert fake.calls == []
+
+
+def test_patch_with_cascade_redrafts_only_following_scenes(store):
+    baseline = seed_drafts(store)
+    fake = FakeLLMClient(
+        responses_by_stage={
+            "scene_rewrite": "重写了第二场。",
+            "scene_writing": ["第三场承接。", "第四场承接。"],
+        }
+    )
+    patched = writer(store, fake).patch_scene(BOOK, CHAPTER, 2, cascade=True)
+    drafts = store.get_scene_drafts(BOOK, CHAPTER)
+    assert drafts[0] == baseline[0] and drafts[1] == patched
+    assert [scene.version for scene in drafts] == [1, 2, 2, 2]
+    assert not any(scene.stale for scene in drafts)
+    assert patched.prose in fake.calls[1][1]
+
+
+def test_editor_warning_and_final_prose_delta_committed_together(store):
+    plan = store.get_latest_plan(BOOK, CHAPTER)
+    issue = AuditIssue(
+        severity="critical_continuity",
+        category="knowledge",
+        scene_no=2,
+        excerpt="守门人看见了账簿。",
+        suggestion="核对知情人。",
+    )
+    gap = InformationGap(
+        gap_id="账簿",
+        fact_truth="印戳被掉包",
+        holders=["守门人"],
+        stakes="渡船归属",
+        status="active",
+        introduced_chapter=2,
+    )
+    fake = FakeLLMClient(
+        responses_by_stage={
+            "prose_polishing": "守门人用手指抹过印戳。",
+            "continuity_audit": '{"issues":[' + issue.model_dump_json() + "]}",
+            "ledger_delta_extraction": LedgerPatch(
+                new_info_gaps=[gap]
+            ).model_dump_json(),
+        }
+    )
+    raw = "渡船过了石桩。\n命运的齿轮开始转动。"
+    prose = ProsePolisher(store, fake).polish(BOOK, plan, raw)
+    assert "第 2 行" in fake.calls[0][1]
+    issues = ContinuityAuditor(store, fake).audit(
+        BOOK, plan, store.get_ledger(BOOK), prose
+    )
+    assert issues == [issue]
+    result = DeltaExtractor(store, fake).extract_and_commit(
+        BOOK, plan, prose, raw_prose=raw, audit_issues=issues
+    )
+    assert result.info_gaps == {"账簿": gap}
+    assert prose in fake.calls[2][1] and raw not in fake.calls[2][1]
+    artifact = store.get_chapter_artifact(BOOK, CHAPTER)
+    assert (artifact.status, artifact.polished_prose, artifact.audit_issues) == (
+        "committed",
+        prose,
+        issues,
+    )
+    assert store.get_ledger(BOOK, CHAPTER) == result
+
+
+def test_invalid_audit_degrades_to_warning(store):
+    fake = FakeLLMClient(["无法核查。"])
+    issues = ContinuityAuditor(store, fake).audit(
+        BOOK,
+        store.get_latest_plan(BOOK, CHAPTER),
+        store.get_ledger(BOOK),
+        "渡船靠岸了。",
+    )
+    assert [issue.category for issue in issues] == ["audit_unavailable"]

@@ -5,7 +5,7 @@ import os
 import re
 import stat
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -29,6 +29,21 @@ if TYPE_CHECKING:
     from psycopg import Connection
 
 ConnectionFactory = Callable[[], ContextManager["Connection"]]
+
+
+class SceneDraftConflictError(RuntimeError):
+    """INVARIANT: Generated prose cannot commit against a changed relay context."""
+
+
+def _check_draft_context(
+    current: Sequence[SceneDraft],
+    expected: Sequence[SceneDraft],
+    chapter_no: int,
+) -> None:
+    if list(current) != list(expected):
+        raise SceneDraftConflictError(
+            f"第 {chapter_no} 章的场景草稿已变化，须用当前草稿重新生成。"
+        )
 
 
 class StoryStore(Protocol):
@@ -63,6 +78,8 @@ class StoryStore(Protocol):
         prose: str,
         *,
         stale: bool = False,
+        invalidate_following: bool = False,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft: ...
     def get_scene_draft(
         self, book_id: str, chapter_no: int, scene_no: int, version: int | None = None
@@ -81,6 +98,14 @@ class StoryStore(Protocol):
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
         committed_deltas: list[StateDelta] | None = None,
+    ) -> None: ...
+    def commit_chapter(
+        self,
+        previous: StateLedger,
+        ledger: StateLedger,
+        artifact: ChapterArtifact,
+        *,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None: ...
     def get_chapter_artifact(
         self, book_id: str, chapter_no: int
@@ -225,6 +250,20 @@ class _Trace:
             raise ValueError(
                 f"LLM trace {self.trace_id!r}, span {self.span_id!r} is immutable"
             )
+
+
+def _validate_chapter_commit(
+    previous: StateLedger, ledger: StateLedger, artifact: ChapterArtifact
+) -> None:
+    if (
+        previous.book_id != ledger.book_id
+        or previous.current_chapter + 1 != ledger.current_chapter
+    ):
+        raise ValueError(
+            "Chapter commit must advance the same book by exactly one chapter"
+        )
+    if artifact.status != "committed" or not artifact.polished_prose:
+        raise ValueError("Chapter commit requires committed final prose")
 
 
 class _WorkspaceStoryStore(ABC):
@@ -467,15 +506,25 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         prose: str,
         *,
         stale: bool = False,
+        invalidate_following: bool = False,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft:
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
         draft = SceneDraft(scene_no=scene_no, prose=prose, version=1, stale=stale)
         with self._lock:
+            if expected_drafts is not None:
+                _check_draft_context(
+                    self.get_scene_drafts(book_id, chapter_no),
+                    expected_drafts,
+                    chapter_no,
+                )
             history = self._books.setdefault(book_id, _BookHistory())
             versions = history.drafts.setdefault((chapter_no, draft.scene_no), [])
             draft.version = len(versions) + 1
             versions.append(draft)
+            if invalidate_following:
+                self._mark_scenes_stale(history, chapter_no, draft.scene_no + 1)
             return draft.model_copy(deep=True)
 
     def get_scene_draft(
@@ -514,9 +563,15 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         with self._lock:
             history = self._books.get(book_id)
             if history is not None:
-                for (chapter, scene), revisions in history.drafts.items():
-                    if chapter == chapter_no and scene >= from_scene_no:
-                        revisions[-1] = revisions[-1].model_copy(update={"stale": True})
+                self._mark_scenes_stale(history, chapter_no, from_scene_no)
+
+    @staticmethod
+    def _mark_scenes_stale(
+        history: _BookHistory, chapter_no: int, from_scene_no: int
+    ) -> None:
+        for (chapter, scene), revisions in history.drafts.items():
+            if chapter == chapter_no and scene >= from_scene_no:
+                revisions[-1].stale = True
 
     def save_chapter_artifact(
         self,
@@ -545,6 +600,43 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                 directory,
                 chapter_no,
                 {"raw.md": raw_prose, "polished.md": polished_prose},
+            )
+
+    def commit_chapter(
+        self,
+        previous: StateLedger,
+        ledger: StateLedger,
+        artifact: ChapterArtifact,
+        *,
+        expected_drafts: Sequence[SceneDraft] | None = None,
+    ) -> None:
+        _validate_chapter_commit(previous, ledger, artifact)
+        book_id, chapter_no = ledger.book_id, ledger.current_chapter
+        directory = self._book_directory(book_id)
+        snapshot = ledger.model_copy(deep=True)
+        record = artifact.model_copy(deep=True)
+        with self._lock:
+            if self.get_ledger(book_id) != previous:
+                raise SceneDraftConflictError(
+                    "Ledger frontier changed before chapter commit"
+                )
+            if expected_drafts is not None:
+                _check_draft_context(
+                    self.get_scene_drafts(book_id, chapter_no),
+                    expected_drafts,
+                    chapter_no,
+                )
+            history = self._books[book_id]
+            history.ledgers[chapter_no] = snapshot
+            history.artifacts[chapter_no] = record
+            self._publish(
+                directory,
+                chapter_no,
+                {
+                    "ledger.json": _json_mirror(snapshot),
+                    "raw.md": record.raw_prose,
+                    "polished.md": record.polished_prose,
+                },
             )
 
     def get_chapter_artifact(
@@ -848,11 +940,19 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         prose: str,
         *,
         stale: bool = False,
+        invalidate_following: bool = False,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft:
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
         draft = SceneDraft(scene_no=scene_no, prose=prose, version=1, stale=stale)
         with self._book_connection(book_id) as db, db.transaction():
+            if expected_drafts is not None:
+                _check_draft_context(
+                    self._read_scene_drafts(db, book_id, chapter_no),
+                    expected_drafts,
+                    chapter_no,
+                )
             row = self._execute(
                 db,
                 """
@@ -877,6 +977,8 @@ class PostgresStoryStore(_WorkspaceStoryStore):
             ).fetchone()
             assert row is not None
             draft.version = row[0]
+            if invalidate_following:
+                self._mark_scenes_stale(db, book_id, chapter_no, draft.scene_no + 1)
         return draft
 
     def get_scene_draft(
@@ -902,15 +1004,20 @@ class PostgresStoryStore(_WorkspaceStoryStore):
     def get_scene_drafts(self, book_id: str, chapter_no: int) -> list[SceneDraft]:
         """Return the latest revision of each scene in scene order, including stale drafts."""
         with self._connection() as db:
-            rows = self._execute(
-                db,
-                """
-                SELECT DISTINCT ON (scene_no) scene_no, prose, version, stale
-                FROM {schema}.scene_drafts WHERE book_id = %s AND chapter_no = %s
-                ORDER BY scene_no, version DESC
-                """,
-                (book_id, chapter_no),
-            ).fetchall()
+            return self._read_scene_drafts(db, book_id, chapter_no)
+
+    def _read_scene_drafts(
+        self, db: "Connection", book_id: str, chapter_no: int
+    ) -> list[SceneDraft]:
+        rows = self._execute(
+            db,
+            """
+            SELECT DISTINCT ON (scene_no) scene_no, prose, version, stale
+            FROM {schema}.scene_drafts WHERE book_id = %s AND chapter_no = %s
+            ORDER BY scene_no, version DESC
+            """,
+            (book_id, chapter_no),
+        ).fetchall()
         return [
             SceneDraft(scene_no=scene_no, prose=prose, version=version, stale=stale)
             for scene_no, prose, version, stale in rows
@@ -925,20 +1032,25 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         if from_scene_no < 1:
             raise ValueError("from_scene_no must be >= 1")
         with self._book_connection(book_id) as db, db.transaction():
-            self._execute(
-                db,
-                """
-                WITH latest AS (
-                    SELECT scene_no, MAX(version) AS version FROM {schema}.scene_drafts
-                    WHERE book_id = %s AND chapter_no = %s AND scene_no >= %s
-                    GROUP BY scene_no
-                )
-                UPDATE {schema}.scene_drafts AS draft SET stale = TRUE FROM latest
-                WHERE draft.book_id = %s AND draft.chapter_no = %s
-                  AND draft.scene_no = latest.scene_no AND draft.version = latest.version
-                """,
-                (book_id, chapter_no, from_scene_no, book_id, chapter_no),
+            self._mark_scenes_stale(db, book_id, chapter_no, from_scene_no)
+
+    def _mark_scenes_stale(
+        self, db: "Connection", book_id: str, chapter_no: int, from_scene_no: int
+    ) -> None:
+        self._execute(
+            db,
+            """
+            WITH latest AS (
+                SELECT scene_no, MAX(version) AS version FROM {schema}.scene_drafts
+                WHERE book_id = %s AND chapter_no = %s AND scene_no >= %s
+                GROUP BY scene_no
             )
+            UPDATE {schema}.scene_drafts AS draft SET stale = TRUE FROM latest
+            WHERE draft.book_id = %s AND draft.chapter_no = %s
+              AND draft.scene_no = latest.scene_no AND draft.version = latest.version
+            """,
+            (book_id, chapter_no, from_scene_no, book_id, chapter_no),
+        )
 
     def save_chapter_artifact(
         self,
@@ -960,36 +1072,87 @@ class PostgresStoryStore(_WorkspaceStoryStore):
             audit_issues=audit_issues or [],
             committed_deltas=committed_deltas or [],
         )
-        payload = artifact.model_dump(mode="json")
         with self._book_connection(book_id) as db:
             with db.transaction():
-                self._execute(
-                    db,
-                    """
-                    INSERT INTO {schema}.chapter_artifacts (
-                        book_id, chapter_no, status, raw_prose, polished_prose,
-                        audit_issues_json, committed_deltas_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (book_id, chapter_no) DO UPDATE SET
-                        status = EXCLUDED.status, raw_prose = EXCLUDED.raw_prose,
-                        polished_prose = EXCLUDED.polished_prose,
-                        audit_issues_json = EXCLUDED.audit_issues_json,
-                        committed_deltas_json = EXCLUDED.committed_deltas_json
-                    """,
-                    (
-                        book_id,
-                        chapter_no,
-                        artifact.status,
-                        artifact.raw_prose,
-                        artifact.polished_prose,
-                        self._jsonb(payload["audit_issues"]),
-                        self._jsonb(payload["committed_deltas"]),
-                    ),
-                )
+                self._write_artifact(db, book_id, chapter_no, artifact)
             self._publish(
                 directory,
                 chapter_no,
                 {"raw.md": raw_prose, "polished.md": polished_prose},
+            )
+
+    def _write_artifact(
+        self,
+        db: "Connection",
+        book_id: str,
+        chapter_no: int,
+        artifact: ChapterArtifact,
+    ) -> None:
+        payload = artifact.model_dump(mode="json")
+        self._execute(
+            db,
+            """
+            INSERT INTO {schema}.chapter_artifacts (
+                book_id, chapter_no, status, raw_prose, polished_prose,
+                audit_issues_json, committed_deltas_json
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (book_id, chapter_no) DO UPDATE SET
+                status = EXCLUDED.status, raw_prose = EXCLUDED.raw_prose,
+                polished_prose = EXCLUDED.polished_prose,
+                audit_issues_json = EXCLUDED.audit_issues_json,
+                committed_deltas_json = EXCLUDED.committed_deltas_json
+            """,
+            (
+                book_id,
+                chapter_no,
+                artifact.status,
+                artifact.raw_prose,
+                artifact.polished_prose,
+                self._jsonb(payload["audit_issues"]),
+                self._jsonb(payload["committed_deltas"]),
+            ),
+        )
+
+    def commit_chapter(
+        self,
+        previous: StateLedger,
+        ledger: StateLedger,
+        artifact: ChapterArtifact,
+        *,
+        expected_drafts: Sequence[SceneDraft] | None = None,
+    ) -> None:
+        _validate_chapter_commit(previous, ledger, artifact)
+        book_id, chapter_no = ledger.book_id, ledger.current_chapter
+        directory = self._book_directory(book_id)
+        with self._book_connection(book_id) as db:
+            with db.transaction():
+                if self._read_ledger(db, book_id, None) != previous:
+                    raise SceneDraftConflictError(
+                        "Ledger frontier changed before chapter commit"
+                    )
+                if expected_drafts is not None:
+                    _check_draft_context(
+                        self._read_scene_drafts(db, book_id, chapter_no),
+                        expected_drafts,
+                        chapter_no,
+                    )
+                self._execute(
+                    db,
+                    """
+                    INSERT INTO {schema}.ledger_snapshots (book_id, chapter_no, ledger_json)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (book_id, chapter_no, self._jsonb(ledger.model_dump(mode="json"))),
+                )
+                self._write_artifact(db, book_id, chapter_no, artifact)
+            self._publish(
+                directory,
+                chapter_no,
+                {
+                    "ledger.json": _json_mirror(ledger),
+                    "raw.md": artifact.raw_prose,
+                    "polished.md": artifact.polished_prose,
+                },
             )
 
     def _read_artifact(

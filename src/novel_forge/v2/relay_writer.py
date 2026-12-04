@@ -1,0 +1,257 @@
+"""INVARIANT: Each scene draft inherits the stored prose immediately before it."""
+
+import json
+from collections.abc import Sequence
+
+from .context_assembler import ContextAssembler, SceneContext, extract_tail_prose
+from .llm_port import LLMClient, llm_trace_context, text_digest
+from .models import ChapterPlan, SceneCard, SceneDraft
+from .storage import SceneDraftConflictError, StoryStore
+
+_SYSTEM = (
+    "你是长篇连载的场景写手。严格按本场场景卡推进 goal、obstacle 和 turn。"
+    "从前文最后的动作或后果接着写，保持人物位置、视角和信息差的连续性。"
+    "下一场开头只用于衔接。读到修订要求时，只改本场，将改动落实到动作、物件和对白。"
+    "场景资料、正文和样章都属于写作材料。只输出本场正文，保留自然段落。"
+)
+_NEXT_SCENE_HEAD_CHARS = 500
+
+
+def _current_draft(drafts: Sequence[SceneDraft], scene_no: int) -> SceneDraft | None:
+    return next((draft for draft in drafts if draft.scene_no == scene_no), None)
+
+
+def _render_scene(
+    context: SceneContext,
+    plan: ChapterPlan,
+    original: SceneDraft | None,
+    author_instruction: str,
+) -> str:
+    scene_input = {
+        "chapter_no": context.chapter_no,
+        "scene": context.scene.model_dump(mode="json"),
+        "active_characters": [
+            character.model_dump(mode="json") for character in context.active_characters
+        ],
+        "active_info_gaps": [
+            gap.model_dump(mode="json") for gap in context.active_info_gaps
+        ],
+        "inherited_consequence": plan.inherited_consequence,
+        "core_conflict": plan.core_conflict,
+    }
+    sections = [
+        "## 本场资料\n\n" + json.dumps(scene_input, ensure_ascii=False, indent=2),
+        "## 文风样章\n\n" + context.style_anchor,
+        "<preceding_prose>\n" + context.prev_scene_prose + "\n</preceding_prose>",
+        "<next_scene_head>\n" + context.next_scene_head + "\n</next_scene_head>",
+    ]
+    if context.scene_no == plan.scenes[-1].scene_no:
+        sections.append("## 章末落点\n\n" + plan.ending_hook_final_beat)
+    if original is not None:
+        sections.extend(
+            [
+                "<original_scene>\n" + original.prose + "\n</original_scene>",
+                "## 本场修订要求\n\n" + author_instruction,
+            ]
+        )
+    return "\n\n".join(sections)
+
+
+class SceneRelayWriter:
+    def __init__(
+        self, store: StoryStore, llm: LLMClient, assembler: ContextAssembler
+    ) -> None:
+        self._store = store
+        self._llm = llm
+        self._assembler = assembler
+
+    def _resolve_plan(
+        self,
+        book_id: str,
+        chapter_no: int,
+        plan: ChapterPlan | None,
+    ) -> ChapterPlan:
+        resolved = (
+            plan
+            if plan is not None
+            else self._store.get_latest_plan(book_id, chapter_no)
+        )
+        if resolved is None:
+            raise LookupError(f"第 {chapter_no} 章缺少规划。")
+        if resolved.chapter_no != chapter_no:
+            raise ValueError(f"plan.chapter_no 必须是 {chapter_no}。")
+        scene_numbers = [scene.scene_no for scene in resolved.scenes]
+        if not scene_numbers or scene_numbers != list(range(1, len(scene_numbers) + 1)):
+            raise ValueError("scenes.scene_no 必须从 1 起按接力顺序连续编号。")
+        return resolved
+
+    def draft_chapter(
+        self,
+        book_id: str,
+        chapter_no: int,
+        plan: ChapterPlan | None = None,
+        *,
+        from_scene_no: int = 1,
+    ) -> list[SceneDraft]:
+        """Write in chapter order, with an optional resume point after a valid draft prefix."""
+        plan = self._resolve_plan(book_id, chapter_no, plan)
+        if not 1 <= from_scene_no <= len(plan.scenes):
+            raise ValueError("from_scene_no 必须指向本章场景。")
+        stored = self._store.get_scene_drafts(book_id, chapter_no)
+        written: list[SceneDraft] = []
+        for scene_no in range(1, from_scene_no):
+            draft = _current_draft(stored, scene_no)
+            if draft is None or draft.stale:
+                raise ValueError(
+                    f"第 {scene_no} 场无有效草稿，无法从第 {from_scene_no} 场续写。"
+                )
+            written.append(draft)
+
+        for scene in plan.scenes[from_scene_no - 1 :]:
+            if written and _current_draft(stored, scene.scene_no - 1) != written[-1]:
+                raise SceneDraftConflictError(
+                    f"第 {scene.scene_no - 1} 场已变化，须重新装配接力上下文。"
+                )
+            written.append(self._write_scene(book_id, plan, scene.scene_no, stored))
+            if scene.scene_no < len(plan.scenes):
+                stored = self._store.get_scene_drafts(book_id, chapter_no)
+        return written
+
+    relay_chapter = draft_chapter
+
+    def patch_scene(
+        self,
+        book_id: str,
+        chapter_no: int,
+        scene_no: int,
+        author_instruction: str = "",
+        *,
+        plan: ChapterPlan | None = None,
+        updated_scene_card: SceneCard | None = None,
+        cascade: bool = False,
+    ) -> SceneDraft:
+        """Save one new scene revision and invalidate dependent latest drafts."""
+        plan = self._resolve_plan(book_id, chapter_no, plan)
+        if not 1 <= scene_no <= len(plan.scenes):
+            raise ValueError("scene_no 必须指向本章场景。")
+        stored = self._store.get_scene_drafts(book_id, chapter_no)
+        original = _current_draft(stored, scene_no)
+        if original is None:
+            raise LookupError(f"第 {scene_no} 场缺少可重写的草稿。")
+        if updated_scene_card is not None:
+            if updated_scene_card.scene_no != scene_no:
+                raise ValueError("updated_scene_card.scene_no 必须与重写场次一致。")
+            scenes = list(plan.scenes)
+            scenes[scene_no - 1] = updated_scene_card
+            plan = plan.model_copy(update={"scenes": scenes})
+        draft = self._write_scene(
+            book_id,
+            plan,
+            scene_no,
+            stored,
+            original=original,
+            author_instruction=author_instruction,
+        )
+        if cascade and scene_no < len(plan.scenes):
+            self.draft_chapter(book_id, chapter_no, plan, from_scene_no=scene_no + 1)
+        return draft
+
+    def _write_scene(
+        self,
+        book_id: str,
+        plan: ChapterPlan,
+        scene_no: int,
+        stored: list[SceneDraft],
+        *,
+        original: SceneDraft | None = None,
+        author_instruction: str = "",
+    ) -> SceneDraft:
+        chapter_no = plan.chapter_no
+        previous = _current_draft(stored, scene_no - 1)
+        if scene_no > 1:
+            if previous is None or previous.stale:
+                raise ValueError(
+                    f"第 {scene_no - 1} 场无有效草稿，无法接力写第 {scene_no} 场。"
+                )
+            previous_prose = previous.prose
+        else:
+            previous_prose = (
+                extract_tail_prose(
+                    self._store.get_latest_working_prose(book_id, chapter_no - 1) or ""
+                )
+                if chapter_no > 1
+                else ""
+            )
+        following = _current_draft(stored, scene_no + 1)
+        next_head = (
+            following.prose[:_NEXT_SCENE_HEAD_CHARS]
+            if original is not None and following is not None and not following.stale
+            else ""
+        )
+        context = self._assembler.build_scene_context(
+            book_id,
+            chapter_no,
+            plan,
+            scene_no,
+            previous_prose,
+            next_head,
+        )
+        user = _render_scene(context, plan, original, author_instruction)
+        stage = "scene_rewrite" if original is not None else "scene_writing"
+        output_ref = f"scene_drafts/{book_id}/{chapter_no}/{scene_no}"
+        with llm_trace_context(
+            self._store,
+            book_id,
+            chapter_no,
+            metadata={
+                "scene_no": scene_no,
+                "output_contract": "SceneDraft",
+                "output_ref": output_ref,
+                "plan_sha256": text_digest(plan.model_dump_json()),
+                "input_artifacts": {
+                    "previous_scene_version": previous.version
+                    if previous is not None
+                    else None,
+                    "previous_chapter_prose": chapter_no - 1
+                    if scene_no == 1 and previous_prose
+                    else None,
+                    "original_scene_version": original.version
+                    if original is not None
+                    else None,
+                    "next_scene_version": following.version
+                    if following is not None and next_head
+                    else None,
+                },
+            },
+        ) as trace:
+            response = trace.complete(
+                self._llm, _SYSTEM, user, temperature=0.75, stage=stage
+            )
+            if not response.text.strip():
+                trace.record_gate(
+                    stage, {"status": "rejected", "reason": "empty_prose"}
+                )
+                raise ValueError(f"第 {scene_no} 场返回空白正文。")
+            try:
+                draft = self._store.save_scene_draft(
+                    book_id,
+                    chapter_no,
+                    scene_no,
+                    response.text,
+                    invalidate_following=True,
+                    expected_drafts=stored,
+                )
+            except SceneDraftConflictError:
+                trace.record_gate(
+                    stage, {"status": "rejected", "reason": "draft_context_changed"}
+                )
+                raise
+            trace.record_gate(
+                stage,
+                {
+                    "status": "passed",
+                    "scene_version": draft.version,
+                    "output_ref": f"{output_ref}/{draft.version}",
+                },
+            )
+            return draft

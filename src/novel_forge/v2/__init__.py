@@ -14,6 +14,7 @@ from .models import (
     StateDelta,
     StateLedger,
 )
+from .relay_writer import SceneRelayWriter
 from .storage import InMemoryStoryStore, PostgresStoryStore, StoryStore
 from .validator import ClicheHit, ClicheScanner, PreFlightValidator, ValidationResult
 
@@ -33,6 +34,7 @@ __all__ = [
     "PreFlightValidator",
     "SceneCard",
     "SceneDraft",
+    "SceneRelayWriter",
     "StateDelta",
     "StateLedger",
     "StoryStore",
