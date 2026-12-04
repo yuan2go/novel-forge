@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .context_assembler import ContextAssembler
-from .delta_extractor import DeltaExtractor
+from .delta_extractor import StateDeltaExtractor
 from .dual_editor import ContinuityAuditor, ProsePolisher
 from .llm_port import LLMClient, text_digest
 from .models import ChapterPlan, SceneDraft, StateLedger
@@ -93,6 +93,7 @@ class ChapterPipeline:
         self.store = store
         self._llm = llm
         self._config_dir = config_dir
+        self._prompts_dir = config_dir / "prompts"
         self._validator = PreFlightValidator()
 
     def _client(self) -> LLMClient:
@@ -151,7 +152,7 @@ class ChapterPipeline:
             self._client(),
             self._assembler(book_id),
             self._validator,
-            self._config_dir / "prompts",
+            self._prompts_dir,
         ).plan_chapter(book_id, chapter_no)
 
     def _checked_plan(
@@ -195,10 +196,18 @@ class ChapterPipeline:
         if drafts == before:
             return
         raw = self._working_text(plan, drafts)
+        status = "drafted" if raw is not None else "planned"
+        artifact = self.store.get_chapter_artifact(book_id, plan.chapter_no)
+        if (
+            artifact is not None
+            and artifact.status == status
+            and artifact.raw_prose == raw
+        ):
+            return
         self.store.save_chapter_artifact(
             book_id,
             plan.chapter_no,
-            status="drafted" if raw is not None else "planned",
+            status=status,
             raw_prose=raw,
             expected_drafts=drafts,
         )
@@ -212,7 +221,9 @@ class ChapterPipeline:
         from_scene_no: int = 1,
     ) -> list[SceneDraft]:
         plan = self._checked_plan(book_id, chapter_no, reread=reread)
-        writer = SceneRelayWriter(self.store, self._client(), self._assembler(book_id))
+        writer = SceneRelayWriter(
+            self.store, self._client(), self._assembler(book_id), self._prompts_dir
+        )
         before = self.store.get_scene_drafts(book_id, chapter_no)
         try:
             return writer.draft_chapter(
@@ -231,7 +242,9 @@ class ChapterPipeline:
         cascade: bool = False,
     ) -> SceneDraft:
         plan = self._checked_plan(book_id, chapter_no)
-        writer = SceneRelayWriter(self.store, self._client(), self._assembler(book_id))
+        writer = SceneRelayWriter(
+            self.store, self._client(), self._assembler(book_id), self._prompts_dir
+        )
         before = self.store.get_scene_drafts(book_id, chapter_no)
         try:
             return writer.patch_scene(
@@ -254,11 +267,15 @@ class ChapterPipeline:
         if raw is None:
             raise ValueError("请先补齐本章全部场景并重写已失效草稿。")
         client = self._client()
-        final = ProsePolisher(self.store, client).polish(book_id, plan, raw)
-        issues = ContinuityAuditor(self.store, client).audit(
+        final = ProsePolisher(self.store, client, self._prompts_dir).polish(
+            book_id, plan, raw
+        )
+        issues = ContinuityAuditor(self.store, client, self._prompts_dir).audit(
             book_id, plan, prior, final
         )
-        return DeltaExtractor(self.store, client).extract_and_commit(
+        return StateDeltaExtractor(
+            self.store, client, self._prompts_dir
+        ).extract_and_commit(
             book_id,
             plan,
             final,
@@ -275,12 +292,24 @@ class ChapterPipeline:
         self.store.rollback_to_chapter(book_id, chapter_no)
         return ledger
 
-    def export_book(self, book_id: str, out_dir: Path) -> Path:
+    def export_book(
+        self,
+        book_id: str,
+        out_dir: Path,
+        *,
+        accepted_workspaces: Path | None = None,
+    ) -> Path:
         ledger = self.store.get_ledger(book_id)
         if ledger is None:
             raise LookupError(f"找不到 {book_id} 的账本。")
         manuscript = [f"# {book_id}"]
-        rows = []
+        accepted = (
+            _read_accepted_rows(accepted_workspaces, book_id)
+            if accepted_workspaces is not None
+            else {}
+        )
+        rows: list[dict] = []
+        candidate_files: dict[str, str] = {}
         for chapter_no in range(1, ledger.current_chapter + 1):
             plan = self.store.get_latest_plan(book_id, chapter_no)
             artifact = self.store.get_chapter_artifact(book_id, chapter_no)
@@ -296,9 +325,13 @@ class ChapterPipeline:
             manuscript.append(
                 f"## 第 {chapter_no} 章　{plan.title_candidate}\n\n{prose}"
             )
-            _atomic_text(out_dir / filename, prose)
-            rows.append(
-                {
+            candidate_files[filename] = prose
+            if chapter_no in accepted:
+                accepted_prose, row = accepted[chapter_no]
+                if accepted_prose != prose:
+                    raise ValueError(f"第 {chapter_no} 章 V2 终稿与验收正文不一致。")
+            else:
+                row = {
                     "book_id": book_id,
                     "chapter_number": chapter_no,
                     "acceptance": None,
@@ -319,10 +352,65 @@ class ChapterPipeline:
                         ],
                     },
                 }
-            )
+            rows.append(row)
+        for filename, prose in candidate_files.items():
+            _atomic_text(out_dir / filename, prose)
         _atomic_text(
             out_dir / "chapter-workspaces.json", json.dumps(rows, indent=2) + "\n"
         )
         path = out_dir / "manuscript.md"
         _atomic_text(path, "\n\n".join(manuscript) + "\n")
         return path
+
+
+def _read_accepted_rows(path: Path, book_id: str) -> dict[int, tuple[str, dict]]:
+    try:
+        from novel_forge.modules.chapter_outcome.acceptance_contract import (
+            resolve_accepted_manuscript,
+        )
+    except ModuleNotFoundError as error:
+        if error.name != "fcntl":
+            raise
+        from runpy import run_path
+
+        # WORKAROUND: On Windows the package initializer requires POSIX locking; the read-only contract does not.
+        contract = (
+            Path(__file__).resolve().parents[1]
+            / "modules"
+            / "chapter_outcome"
+            / "acceptance_contract.py"
+        )
+        resolve_accepted_manuscript = run_path(str(contract))[
+            "resolve_accepted_manuscript"
+        ]
+
+    workspaces = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(workspaces, list):
+        raise ValueError("验收工作区导出须为 JSON 数组。")
+    result: dict[int, tuple[str, dict]] = {}
+    for row in workspaces:
+        if not isinstance(row, dict):
+            raise ValueError("验收工作区条目须为 JSON 对象。")
+        acceptance = row.get("acceptance")
+        if row.get("book_id") != book_id or not isinstance(acceptance, dict):
+            continue
+        if acceptance.get("status") != "COMMITTED":
+            continue
+        try:
+            resolved = resolve_accepted_manuscript(row)
+            prose = resolved["candidate"]["content"]["text"]
+            chapter_no = acceptance["accepted_through_chapter"]
+            plan_hash = row["run"]["command"]["chapter_plan_content_hash"]
+        except (KeyError, TypeError, AttributeError, ValueError) as error:
+            raise ValueError("导入的章节验收证据无法校验。") from error
+        if (
+            type(chapter_no) is not int
+            or chapter_no < 1
+            or not isinstance(prose, str)
+            or not plan_hash
+        ):
+            raise ValueError("验收工作区缺少有效章节号、规划哈希或正文。")
+        if chapter_no in result and result[chapter_no] != (prose, row):
+            raise ValueError(f"第 {chapter_no} 章存在冲突的验收工作区记录。")
+        result[chapter_no] = prose, row
+    return result

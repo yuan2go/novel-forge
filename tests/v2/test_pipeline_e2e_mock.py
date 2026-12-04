@@ -1,9 +1,16 @@
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from novel_forge.v2.cli import _JsonTransportClient, main, make_parser
-from novel_forge.v2.llm_port import FakeLLMClient
+from novel_forge.v2.cli import (
+    _JsonTransportClient,
+    _StageProviderClient,
+    main,
+    make_parser,
+)
+from novel_forge.v2.llm_port import FakeLLMClient, LLMResponse
 from novel_forge.v2.models import (
     ChapterPlan,
     InformationGap,
@@ -52,7 +59,9 @@ def plan_for(chapter):
     )
 
 
-def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(tmp_path):
+def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
+    tmp_path, capsys
+):
     workspace = tmp_path / "workspace"
     store = InMemoryStoryStore(workspace)
     brief = tmp_path / "brief.md"
@@ -128,6 +137,10 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(tm
         return ""
 
     assert main(["run", BOOK, "1"], store=store, llm=fake, input_fn=confirm) == 0
+    summary = capsys.readouterr().out
+    assert "抢在封闸前取回箱里的账簿" in summary
+    assert "取到铁链 / 桥板松动 / 浮标被扯低" in summary
+    assert "ch01_plan.json" in summary
     assert store.is_plan_human_approved(BOOK, 1)
     assert store.get_latest_plan(BOOK, 1).title_candidate == "人工确认的标题"
     assert store.get_ledger(BOOK, 1).info_gaps[gap.gap_id] == gap
@@ -181,13 +194,57 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(tm
         for row in export
     )
     assert (out / "chapter-3-candidate.txt").is_file()
+    invalid_acceptance = tmp_path / "unverified.json"
+    export[0]["acceptance"] = {"status": "COMMITTED", "acceptance_id": "unverified"}
+    invalid_acceptance.write_text(json.dumps(export), encoding="utf-8")
+    with pytest.raises(ValueError, match="验收证据无法校验"):
+        pipeline.export_book(
+            BOOK, tmp_path / "rejected", accepted_workspaces=invalid_acceptance
+        )
+    assert not (tmp_path / "rejected").exists()
 
-    assert main(["rollback", BOOK, "1"], store=store) == 0
+    assert main(["rollback", BOOK, "--to-chapter", "1"], store=store) == 0
     assert store.get_ledger(BOOK).info_gaps[gap.gap_id] == gap
     assert store.get_latest_plan(BOOK, 3) is None
     assert store.get_scene_drafts(BOOK, 2) == []
     assert store.get_chapter_artifact(BOOK, 3) is None
     assert not (workspace / BOOK / "ch03_plan.json").exists()
+    assert not (workspace / BOOK / "ch03_final.md").exists()
+    assert not (workspace / BOOK / "ledger_ch03.json").exists()
+
+    revised_second = "他把空箱拖回渡口。"
+    revised_third = "泥里露出一张新货单。"
+    beat = plan_for(2).ending_hook_final_beat
+    replay = FakeLLMClient(
+        responses_by_stage={
+            "story_planning": [plan_for(n).model_dump_json() for n in (2, 3)],
+            "scene_writing": ["空箱的把手生锈了。", "水褪下去。", beat] * 2,
+            "prose_polishing": [revised_second, revised_third],
+            "continuity_audit": ['{"issues":[]}'] * 2,
+            "delta_extraction": [
+                LedgerPatch(chapter_conflict_tags=["重写-2"]).model_dump_json(),
+                LedgerPatch(info_gap_updates={gap.gap_id: resolved}).model_dump_json(),
+            ],
+        }
+    )
+    assert (
+        main(["run", BOOK, "2", "--auto"], store=store, llm=replay, input_fn=no_pause)
+        == 0
+    )
+    assert store.get_ledger(BOOK, 2).info_gaps[gap.gap_id] == gap
+    assert (
+        main(["run", BOOK, "3", "--auto"], store=store, llm=replay, input_fn=no_pause)
+        == 0
+    )
+    assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved
+    assert [item.version for item in store.get_scene_drafts(BOOK, 2)] == [1, 1, 1]
+    (next_plan,) = [call for call in replay.calls if call[-1] == "story_planning"][1:]
+    assert revised_second in next_plan[1] and "锁眼留着盐霜。" not in next_plan[1]
+    rebuilt = pipeline.export_book(BOOK, tmp_path / "rebuilt").read_text(
+        encoding="utf-8"
+    )
+    assert all(prose in rebuilt for prose in (tail, revised_second, revised_third))
+    assert "锁眼留着盐霜。" not in rebuilt and "推起闸板的是守门人。" not in rebuilt
 
 
 def test_legacy_brief_and_parser(tmp_path):
@@ -244,6 +301,83 @@ def test_cli_refuses_real_dispatch_without_an_authority_binder(
     monkeypatch, capsys, tmp_path
 ):
     monkeypatch.delenv("NOVEL_FORGE_V2_REQUEST_BINDER", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "production")
     store = InMemoryStoryStore(tmp_path / "workspace")
     assert main(["plan", BOOK, "1"], store=store) == 1
     assert "NOVEL_FORGE_V2_REQUEST_BINDER" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (
+            ["init", BOOK, "brief.md", "--style-anchor", "style.md"],
+            {"brief_path": Path("brief.md"), "style_anchor": Path("style.md")},
+        ),
+        (["plan", BOOK, "1"], {"chapter_no": 1}),
+        (
+            ["draft", BOOK, "2", "--from-scene", "3", "--auto"],
+            {"chapter_no": 2, "from_scene": 3, "auto": True},
+        ),
+        (
+            ["patch-scene", BOOK, "2", "3", "--cascade"],
+            {"scene_no": 3, "cascade": True},
+        ),
+        (["finalize", BOOK, "2"], {"chapter_no": 2}),
+        (["run", BOOK, "3", "--auto"], {"chapter_no": 3, "auto": True}),
+        (["rollback", BOOK, "--to-chapter", "1"], {"to_chapter": 1}),
+        (
+            ["export", BOOK, "out", "--accepted-workspaces", "accepted.json"],
+            {"out_dir": Path("out"), "accepted_workspaces": Path("accepted.json")},
+        ),
+    ],
+)
+def test_parser_commands(arguments, expected):
+    args = make_parser().parse_args(["--workspace", "library", *arguments])
+    assert (args.command, args.book_id, args.workspace) == (
+        arguments[0],
+        BOOK,
+        Path("library"),
+    )
+    assert {key: getattr(args, key) for key in expected} == expected
+
+
+def test_cli_dispatches_local_provider_by_stage_without_binder(monkeypatch):
+    from novel_forge.modules.provider_control import composition
+    from novel_forge.v2 import cli
+
+    monkeypatch.delenv("NOVEL_FORGE_V2_REQUEST_BINDER", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "development")
+    monkeypatch.setenv("NOVEL_FORGE_PLANNING_PROVIDER", "deepseek")
+    monkeypatch.setenv("NOVEL_FORGE_MODEL_PROVIDER", "openai")
+    builds = []
+    calls = []
+
+    def registry(*, environment, provider_ids):
+        builds.append(environment)
+        return SimpleNamespace(resolve=lambda provider: next(iter(provider_ids)))
+
+    class Adapter:
+        def __init__(self, provider, binder, *, store):
+            assert binder is None
+            self.provider = provider
+
+        def complete(self, system, user, *, temperature, json_mode, stage):
+            calls.append((self.provider, temperature, json_mode, stage))
+            return LLMResponse("原样正文", "test", 1, 1, 2)
+
+    monkeypatch.setattr(composition, "build_provider_adapter_registry", registry)
+    monkeypatch.setattr(cli, "ExistingProviderLLMAdapter", Adapter)
+    client = _StageProviderClient(InMemoryStoryStore())
+    client.complete(
+        "规划", "前文", temperature=0.45, json_mode=True, stage="story_planning"
+    )
+    result = client.complete("写作", "前文", temperature=0.85, stage="scene_writing")
+    client.complete("精修", "前文", temperature=0.35, stage="prose_polishing")
+    assert result.text == "原样正文"
+    assert calls == [
+        ("deepseek", 0.45, True, "story_planning"),
+        ("openai", 0.85, False, "scene_writing"),
+        ("openai", 0.35, False, "prose_polishing"),
+    ]
+    assert len(builds) == 2
