@@ -1,0 +1,328 @@
+"""INVARIANT: Only complete, fresh scene drafts can advance the V2 chapter ledger."""
+
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .context_assembler import ContextAssembler
+from .delta_extractor import DeltaExtractor
+from .dual_editor import ContinuityAuditor, ProsePolisher
+from .llm_port import LLMClient, text_digest
+from .models import ChapterPlan, SceneDraft, StateLedger
+from .planner import ConflictPlanner
+from .relay_writer import SceneRelayWriter
+from .storage import StoryStore
+from .validator import PreFlightValidator
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "config" / "v2_lean"
+
+
+def _brief_ledger(book_id: str, path: Path) -> StateLedger:
+    text = path.read_text(encoding="utf-8-sig").strip()
+    if not text:
+        raise ValueError("创作简报为空。")
+    if path.suffix.lower() != ".json":
+        sections: dict[str, list[str]] = {}
+        heading = ""
+        for line in text.splitlines():
+            if line.startswith("#"):
+                heading = line.lstrip("#").strip()
+            else:
+                sections.setdefault(heading, []).append(line)
+        goal = (
+            "\n".join(sections.get("卷纲目标", sections.get("卷纲", []))).strip()
+            or text
+        )
+        rules = "\n".join(sections.get("世界规则", [])).strip() or text
+        return StateLedger(
+            book_id=book_id,
+            current_chapter=0,
+            world_rules_summary=rules[:1500],
+            volume_arc_goal=goal,
+        )
+
+    brief = json.loads(text)
+    if not isinstance(brief, dict):
+        raise ValueError("brief.json 必须是一个 JSON 对象。")
+    goal = brief.get("volume_arc_goal") or brief.get("idea")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("brief.json 需要 volume_arc_goal 或 idea。")
+    if "world_rules_summary" in brief:
+        return StateLedger.model_validate(
+            {
+                **brief,
+                "book_id": book_id,
+                "current_chapter": 0,
+                "volume_arc_goal": goal,
+            }
+        )
+    rules = "\n".join(
+        value
+        for key in ("constraints", "source_boundaries")
+        for value in (brief.get(key) if isinstance(brief.get(key), list) else [])
+        if isinstance(value, str)
+    )
+    return StateLedger(
+        book_id=book_id,
+        current_chapter=0,
+        world_rules_summary=(rules or goal)[:1500],
+        volume_arc_goal=goal,
+    )
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(file.name)
+    try:
+        with file:
+            file.write(text.encode("utf-8"))
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+class ChapterPipeline:
+    def __init__(
+        self,
+        store: StoryStore,
+        llm: LLMClient | None = None,
+        *,
+        config_dir: Path = DEFAULT_CONFIG,
+    ) -> None:
+        self.store = store
+        self._llm = llm
+        self._config_dir = config_dir
+        self._validator = PreFlightValidator()
+
+    def _client(self) -> LLMClient:
+        if self._llm is None:
+            raise ValueError("此步骤需要 LLMClient。")
+        return self._llm
+
+    def _book_dir(self, book_id: str) -> Path:
+        root = self.store.workspace_dir
+        if root is None:
+            raise ValueError("此步骤需要工作区目录。")
+        path = root / book_id
+        if path.parent != root or path.resolve() != path or book_id in {"", ".", ".."}:
+            raise ValueError("book_id 必须是单一工作区名称。")
+        return path
+
+    def _assembler(self, book_id: str) -> ContextAssembler:
+        style = self._config_dir / "style_anchor.md"
+        if self.store.workspace_dir is not None:
+            book_style = self._book_dir(book_id) / "style_anchor.md"
+            if book_style.is_symlink():
+                raise ValueError("书章工作区样章须为普通文件。")
+            if book_style.is_file():
+                style = book_style
+        return ContextAssembler(self.store, style)
+
+    def init_book(
+        self, book_id: str, brief_path: Path, style_anchor_path: Path
+    ) -> StateLedger:
+        style = style_anchor_path.read_text(encoding="utf-8-sig")
+        if not style.strip():
+            raise ValueError("文风样章为空。")
+        ledger = _brief_ledger(book_id, brief_path)
+        target = self._book_dir(book_id) / "style_anchor.md"
+        current = self.store.get_ledger(book_id)
+        if current is not None and current.current_chapter > 0:
+            raise ValueError("已有入账章节的故事不能重新初始化。")
+        self.store.save_ledger_snapshot(ledger)
+        _atomic_text(target, style)
+        return ledger
+
+    def _frontier(self, book_id: str, chapter_no: int) -> StateLedger:
+        ledger = self.store.get_ledger(book_id)
+        if ledger is None:
+            raise LookupError("请先初始化故事账本。")
+        if ledger.current_chapter + 1 != chapter_no:
+            raise ValueError(
+                f"当前待写章节为 {ledger.current_chapter + 1}，收到 {chapter_no}。"
+            )
+        return ledger
+
+    def plan(self, book_id: str, chapter_no: int) -> ChapterPlan:
+        self._frontier(book_id, chapter_no)
+        return ConflictPlanner(
+            self.store,
+            self._client(),
+            self._assembler(book_id),
+            self._validator,
+            self._config_dir / "prompts",
+        ).plan_chapter(book_id, chapter_no)
+
+    def _checked_plan(
+        self, book_id: str, chapter_no: int, *, reread: bool = False
+    ) -> ChapterPlan:
+        ledger = self._frontier(book_id, chapter_no)
+        if reread:
+            path = self._book_dir(book_id) / f"ch{chapter_no:02d}_plan.json"
+            if path.is_symlink():
+                raise ValueError("规划镜像须为普通文件。")
+            plan = ChapterPlan.model_validate_json(
+                path.read_bytes().decode("utf-8-sig")
+            )
+        else:
+            plan = self.store.get_latest_plan(book_id, chapter_no)
+        if plan is None:
+            raise LookupError("请先生成本章规划。")
+        if plan.chapter_no != chapter_no:
+            raise ValueError(f"规划章节号必须为 {chapter_no}。")
+        result = self._validator.validate_plan(plan, ledger)
+        if not result.passed:
+            raise ValueError("\n".join(result.errors))
+        if reread:
+            self.store.load_plan_from_workspace(book_id, chapter_no, expected_plan=plan)
+        return plan
+
+    @staticmethod
+    def _working_text(plan: ChapterPlan, drafts: list[SceneDraft]) -> str | None:
+        if [draft.scene_no for draft in drafts] != [
+            scene.scene_no for scene in plan.scenes
+        ]:
+            return None
+        if any(draft.stale or not draft.prose.strip() for draft in drafts):
+            return None
+        return "\n\n".join(draft.prose for draft in drafts)
+
+    def _sync_working(
+        self, book_id: str, plan: ChapterPlan, before: list[SceneDraft]
+    ) -> None:
+        drafts = self.store.get_scene_drafts(book_id, plan.chapter_no)
+        if drafts == before:
+            return
+        raw = self._working_text(plan, drafts)
+        self.store.save_chapter_artifact(
+            book_id,
+            plan.chapter_no,
+            status="drafted" if raw is not None else "planned",
+            raw_prose=raw,
+            expected_drafts=drafts,
+        )
+
+    def draft(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        reread: bool = True,
+        from_scene_no: int = 1,
+    ) -> list[SceneDraft]:
+        plan = self._checked_plan(book_id, chapter_no, reread=reread)
+        writer = SceneRelayWriter(self.store, self._client(), self._assembler(book_id))
+        before = self.store.get_scene_drafts(book_id, chapter_no)
+        try:
+            return writer.draft_chapter(
+                book_id, chapter_no, plan, from_scene_no=from_scene_no
+            )
+        finally:
+            self._sync_working(book_id, plan, before)
+
+    def patch_scene(
+        self,
+        book_id: str,
+        chapter_no: int,
+        scene_no: int,
+        instruction: str = "",
+        *,
+        cascade: bool = False,
+    ) -> SceneDraft:
+        plan = self._checked_plan(book_id, chapter_no)
+        writer = SceneRelayWriter(self.store, self._client(), self._assembler(book_id))
+        before = self.store.get_scene_drafts(book_id, chapter_no)
+        try:
+            return writer.patch_scene(
+                book_id, chapter_no, scene_no, instruction, plan=plan, cascade=cascade
+            )
+        finally:
+            self._sync_working(book_id, plan, before)
+
+    def finalize(self, book_id: str, chapter_no: int) -> StateLedger:
+        existing = self.store.get_ledger(book_id, chapter_no)
+        if existing is not None and chapter_no > 0:
+            artifact = self.store.get_chapter_artifact(book_id, chapter_no)
+            if artifact is not None and artifact.status == "committed":
+                self.store.sync_chapter_mirrors(book_id, chapter_no)
+                return existing
+        plan = self._checked_plan(book_id, chapter_no)
+        prior = self._frontier(book_id, chapter_no)
+        drafts = self.store.get_scene_drafts(book_id, chapter_no)
+        raw = self._working_text(plan, drafts)
+        if raw is None:
+            raise ValueError("请先补齐本章全部场景并重写已失效草稿。")
+        client = self._client()
+        final = ProsePolisher(self.store, client).polish(book_id, plan, raw)
+        issues = ContinuityAuditor(self.store, client).audit(
+            book_id, plan, prior, final
+        )
+        return DeltaExtractor(self.store, client).extract_and_commit(
+            book_id,
+            plan,
+            final,
+            raw_prose=raw,
+            audit_issues=issues,
+            expected_drafts=drafts,
+            expected_ledger=prior,
+        )
+
+    def rollback(self, book_id: str, chapter_no: int) -> StateLedger:
+        ledger = self.store.get_ledger(book_id, chapter_no)
+        if ledger is None:
+            raise LookupError(f"找不到第 {chapter_no} 章快照。")
+        self.store.rollback_to_chapter(book_id, chapter_no)
+        return ledger
+
+    def export_book(self, book_id: str, out_dir: Path) -> Path:
+        ledger = self.store.get_ledger(book_id)
+        if ledger is None:
+            raise LookupError(f"找不到 {book_id} 的账本。")
+        manuscript = [f"# {book_id}"]
+        rows = []
+        for chapter_no in range(1, ledger.current_chapter + 1):
+            plan = self.store.get_latest_plan(book_id, chapter_no)
+            artifact = self.store.get_chapter_artifact(book_id, chapter_no)
+            if (
+                plan is None
+                or artifact is None
+                or artifact.status != "committed"
+                or not artifact.polished_prose
+            ):
+                raise ValueError(f"第 {chapter_no} 章缺少已入账的规划或终稿。")
+            prose = artifact.polished_prose
+            filename = f"chapter-{chapter_no}-candidate.txt"
+            manuscript.append(
+                f"## 第 {chapter_no} 章　{plan.title_candidate}\n\n{prose}"
+            )
+            _atomic_text(out_dir / filename, prose)
+            rows.append(
+                {
+                    "book_id": book_id,
+                    "chapter_number": chapter_no,
+                    "acceptance": None,
+                    "run": {
+                        "command": {
+                            "chapter_plan_content_hash": text_digest(
+                                plan.model_dump_json()
+                            )
+                        }
+                    },
+                    "v2_commit": {
+                        "status": artifact.status,
+                        "candidate_file": filename,
+                        "content_hash": text_digest(prose),
+                        "audit_issues": [
+                            issue.model_dump(mode="json")
+                            for issue in artifact.audit_issues
+                        ],
+                    },
+                }
+            )
+        _atomic_text(
+            out_dir / "chapter-workspaces.json", json.dumps(rows, indent=2) + "\n"
+        )
+        path = out_dir / "manuscript.md"
+        _atomic_text(path, "\n\n".join(manuscript) + "\n")
+        return path

@@ -68,7 +68,7 @@ class StoryStore(Protocol):
         self, book_id: str, chapter_no: int, version: int | None = None
     ) -> bool: ...
     def load_plan_from_workspace(
-        self, book_id: str, chapter_no: int
+        self, book_id: str, chapter_no: int, *, expected_plan: ChapterPlan | None = None
     ) -> ChapterPlan: ...
     def save_scene_draft(
         self,
@@ -98,6 +98,7 @@ class StoryStore(Protocol):
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
         committed_deltas: list[StateDelta] | None = None,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None: ...
     def commit_chapter(
         self,
@@ -285,7 +286,9 @@ class _WorkspaceStoryStore(ABC):
     def get_latest_plan(self, book_id: str, chapter_no: int) -> ChapterPlan | None:
         return self.get_plan(book_id, chapter_no)
 
-    def load_plan_from_workspace(self, book_id: str, chapter_no: int) -> ChapterPlan:
+    def load_plan_from_workspace(
+        self, book_id: str, chapter_no: int, *, expected_plan: ChapterPlan | None = None
+    ) -> ChapterPlan:
         directory = self._book_directory(book_id)
         if directory is None:
             raise ValueError(
@@ -299,6 +302,8 @@ class _WorkspaceStoryStore(ABC):
             raise ValueError(
                 f"{path.name}: chapter_no must be {chapter_no}, got {plan.chapter_no}"
             )
+        if expected_plan is not None and plan != expected_plan:
+            raise SceneDraftConflictError("规划文件在校验期间变化，请重新确认。")
         self.save_plan(book_id, plan, human_approved=True)
         return plan
 
@@ -514,6 +519,9 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         draft = SceneDraft(scene_no=scene_no, prose=prose, version=1, stale=stale)
         with self._lock:
             if expected_drafts is not None:
+                latest = self.get_ledger(book_id)
+                if latest is not None and latest.current_chapter >= chapter_no:
+                    raise SceneDraftConflictError("已入账章节不能更新场景")
                 _check_draft_context(
                     self.get_scene_drafts(book_id, chapter_no),
                     expected_drafts,
@@ -583,6 +591,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
         committed_deltas: list[StateDelta] | None = None,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None:
         directory = self._book_directory(book_id)
         _check_chapter_no(chapter_no)
@@ -594,6 +603,15 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             committed_deltas=committed_deltas or [],
         ).model_copy(deep=True)
         with self._lock:
+            if expected_drafts is not None:
+                latest = self.get_ledger(book_id)
+                if latest is not None and latest.current_chapter >= chapter_no:
+                    raise SceneDraftConflictError("已入账章节不能更新工作稿")
+                _check_draft_context(
+                    self.get_scene_drafts(book_id, chapter_no),
+                    expected_drafts,
+                    chapter_no,
+                )
             history = self._books.setdefault(book_id, _BookHistory())
             history.artifacts[chapter_no] = artifact
             self._publish(
@@ -948,6 +966,9 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         draft = SceneDraft(scene_no=scene_no, prose=prose, version=1, stale=stale)
         with self._book_connection(book_id) as db, db.transaction():
             if expected_drafts is not None:
+                latest = self._read_ledger(db, book_id, None)
+                if latest is not None and latest.current_chapter >= chapter_no:
+                    raise SceneDraftConflictError("已入账章节不能更新场景")
                 _check_draft_context(
                     self._read_scene_drafts(db, book_id, chapter_no),
                     expected_drafts,
@@ -1062,6 +1083,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
         committed_deltas: list[StateDelta] | None = None,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None:
         directory = self._book_directory(book_id)
         _check_chapter_no(chapter_no)
@@ -1074,6 +1096,15 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         )
         with self._book_connection(book_id) as db:
             with db.transaction():
+                if expected_drafts is not None:
+                    latest = self._read_ledger(db, book_id, None)
+                    if latest is not None and latest.current_chapter >= chapter_no:
+                        raise SceneDraftConflictError("已入账章节不能更新工作稿")
+                    _check_draft_context(
+                        self._read_scene_drafts(db, book_id, chapter_no),
+                        expected_drafts,
+                        chapter_no,
+                    )
                 self._write_artifact(db, book_id, chapter_no, artifact)
             self._publish(
                 directory,

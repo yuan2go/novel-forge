@@ -52,6 +52,7 @@ class DeltaExtractor:
         raw_prose: str | None = None,
         audit_issues: Sequence[AuditIssue] = (),
         expected_drafts: Sequence[SceneDraft] | None = None,
+        expected_ledger: StateLedger | None = None,
     ) -> StateLedger:
         chapter_no = plan.chapter_no
         previous = self._store.get_ledger(book_id)
@@ -59,6 +60,8 @@ class DeltaExtractor:
             raise ValueError(
                 f"第 {chapter_no} 章入账需要第 {chapter_no - 1} 章是当前账本前沿。"
             )
+        if expected_ledger is not None and previous != expected_ledger:
+            raise ValueError("终稿核查使用的账本在提取前发生变化。")
         if not final_prose.strip():
             raise ValueError("不可从空白正文提取状态变化。")
         system = (
