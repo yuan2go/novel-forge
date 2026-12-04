@@ -1,0 +1,205 @@
+"""INVARIANT: The V2 planner saves a candidate only after the deterministic preflight passes."""
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from string import Template
+from typing import Literal
+
+from pydantic import BaseModel, ValidationError
+
+from .context_assembler import ContextAssembler, PlanningContext
+from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
+from .models import ChapterPlan
+from .storage import StoryStore
+from .validator import PreFlightValidator
+
+_STAGE = "story_planning"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningAttemptFailure:
+    attempt: int
+    phase: Literal["json", "preflight"]
+    issues: tuple[str, ...]
+
+
+class PlanningGateError(RuntimeError):
+    def __init__(
+        self,
+        book_id: str,
+        chapter_no: int,
+        failures: Sequence[PlanningAttemptFailure],
+    ) -> None:
+        self.book_id = book_id
+        self.chapter_no = chapter_no
+        self.failures = tuple(failures)
+        self.attempts = len(self.failures)
+        issues = "；".join(self.failures[-1].issues)
+        super().__init__(
+            f"第 {chapter_no} 章规划校验失败（共 {self.attempts} 次）：{issues}"
+        )
+
+
+def _model_list(values: Sequence[BaseModel]) -> list[dict]:
+    return [item.model_dump(mode="json") for item in values]
+
+
+def _render_user(template: str, context: PlanningContext, schema: str) -> str:
+    ledger = {
+        "snapshot_chapter": context.ledger.current_chapter,
+        "world_rules_summary": context.ledger.world_rules_summary,
+        "active_characters": _model_list(context.active_characters),
+        "active_info_gaps": _model_list(context.active_info_gaps),
+        "open_hooks": _model_list(context.open_hooks),
+        "recent_conflict_tags": context.ledger.recent_conflict_tags,
+    }
+    return Template(template).substitute(
+        chapter_no=context.chapter_no,
+        volume_arc_goal=context.volume_arc_goal,
+        ledger_json=json.dumps(ledger, ensure_ascii=False, indent=2),
+        previous_chapter_tail=context.previous_chapter_tail,
+        recent_deltas_json=json.dumps(
+            _model_list(context.recent_deltas), ensure_ascii=False, indent=2
+        ),
+        chapter_plan_schema=schema,
+    )
+
+
+def _json_errors(error: ValueError | RecursionError) -> tuple[str, ...]:
+    if isinstance(error, ValidationError):
+        return tuple(
+            f"{'.'.join(map(str, detail['loc'])) or 'JSON'}：{detail['msg']}"
+            for detail in error.errors(include_url=False, include_input=False)
+        )
+    return (f"JSON：{error}",)
+
+
+def _retry_prompt(user: str, failure: PlanningAttemptFailure) -> str:
+    issues = "\n".join(f"- {issue}" for issue in failure.issues)
+    return f"{user}\n\n## 上次规划未通过校验\n\n{issues}\n\n请修正以上问题，重新输出完整的合法 JSON。\n"
+
+
+class ConflictPlanner:
+    def __init__(
+        self,
+        store: StoryStore,
+        llm: LLMClient,
+        assembler: ContextAssembler,
+        validator: PreFlightValidator,
+        prompts_dir: Path,
+    ) -> None:
+        self._store = store
+        self._llm = llm
+        self._assembler = assembler
+        self._validator = validator
+        self._prompts_dir = prompts_dir
+
+    def _evaluate(
+        self,
+        text: str,
+        context: PlanningContext,
+        attempt: int,
+    ) -> tuple[ChapterPlan | None, PlanningAttemptFailure | None]:
+        try:
+            plan = parse_json_strict(text, ChapterPlan)
+        except (ValueError, RecursionError) as error:
+            return None, PlanningAttemptFailure(attempt, "json", _json_errors(error))
+        result = self._validator.validate_plan(plan, context.ledger)
+        issues = list(result.errors)
+        if plan.chapter_no != context.chapter_no:
+            issues.append(
+                f"chapter_no：目标为 {context.chapter_no}，实际为 {plan.chapter_no}。"
+            )
+        if not result.passed and not issues:
+            issues.append("ChapterPlan：未通过规划前置校验。")
+        if issues:
+            return None, PlanningAttemptFailure(attempt, "preflight", tuple(issues))
+        return plan, None
+
+    def plan_chapter(
+        self, book_id: str, chapter_no: int, max_retries: int = 2
+    ) -> ChapterPlan:
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        context = self._assembler.build_planning_context(book_id, chapter_no)
+        system = (self._prompts_dir / "planner_system.md").read_text(
+            encoding="utf-8-sig"
+        )
+        template = (self._prompts_dir / "planner_user.md").read_text(
+            encoding="utf-8-sig"
+        )
+        schema = json.dumps(
+            ChapterPlan.model_json_schema(), ensure_ascii=False, indent=2
+        )
+        base_user = _render_user(template, context, schema)
+        user = base_user
+        failures: list[PlanningAttemptFailure] = []
+        workspace_dir = self._store.workspace_dir
+
+        for attempt in range(1, max_retries + 2):
+            with llm_trace_context(
+                self._store,
+                book_id,
+                chapter_no,
+                metadata={
+                    "attempt": attempt,
+                    "workspace_dir": str(workspace_dir)
+                    if workspace_dir is not None
+                    else None,
+                    "input_artifacts": {
+                        "ledger_chapter": context.ledger.current_chapter,
+                        "previous_prose_chapter": chapter_no - 1
+                        if context.previous_chapter_tail
+                        else None,
+                        "delta_chapters": context.recent_delta_chapters,
+                    },
+                    "output_schema": "ChapterPlan",
+                    "output_schema_sha256": text_digest(schema),
+                    "system_template_sha256": text_digest(system),
+                    "user_template_sha256": text_digest(template),
+                },
+            ) as trace:
+                response = trace.complete(
+                    self._llm,
+                    system,
+                    user,
+                    temperature=0.45,
+                    json_mode=True,
+                    stage=_STAGE,
+                )
+
+                plan, failure = self._evaluate(response.text, context, attempt)
+                if failure is not None:
+                    trace.record_gate(
+                        _STAGE,
+                        {
+                            "status": "rejected",
+                            "phase": failure.phase,
+                            "issues": list(failure.issues),
+                        },
+                    )
+                    failures.append(failure)
+                    user = _retry_prompt(base_user, failure)
+                else:
+                    assert plan is not None
+                    version = self._store.save_plan(book_id, plan)
+                    mirror = (
+                        workspace_dir / book_id / f"ch{chapter_no:02d}_plan.json"
+                        if workspace_dir is not None
+                        else None
+                    )
+                    trace.record_gate(
+                        _STAGE,
+                        {
+                            "status": "passed",
+                            "phase": "preflight",
+                            "plan_version": version,
+                            "output_location": str(mirror)
+                            if mirror is not None
+                            else None,
+                        },
+                    )
+                    return plan
+        raise PlanningGateError(book_id, chapter_no, failures)

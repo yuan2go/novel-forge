@@ -1,0 +1,434 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from novel_forge.modules.provider_control.contracts import (
+    ProviderControlLevel,
+    ProviderInvocationRequest,
+    ProviderInvocationResult,
+)
+from novel_forge.v2.context_assembler import ContextAssembler, extract_tail_prose
+from novel_forge.v2.llm_port import (
+    ExistingProviderLLMAdapter,
+    FakeLLMClient,
+    LLMResponse,
+    llm_trace_context,
+    parse_json_strict,
+)
+from novel_forge.v2.models import (
+    ChapterPlan,
+    CharacterState,
+    InformationGap,
+    OpenHook,
+    SceneCard,
+    StateDelta,
+    StateLedger,
+)
+from novel_forge.v2.planner import ConflictPlanner, PlanningGateError
+from novel_forge.v2.storage import InMemoryStoryStore
+from novel_forge.v2.validator import PreFlightValidator
+
+CONFIG = Path(__file__).resolve().parents[2] / "config" / "v2_lean"
+BOOK = "渡口"
+
+
+def make_character(char_id, last_seen_chapter):
+    return CharacterState(
+        char_id=char_id,
+        name=char_id,
+        status="alive",
+        location="码头",
+        current_goal="找回账簿",
+        last_seen_chapter=last_seen_chapter,
+    )
+
+
+def make_gap(gap_id, *, holders=(), misled=None, status="active"):
+    return InformationGap(
+        gap_id=gap_id,
+        fact_truth=f"{gap_id}的真相",
+        holders=list(holders),
+        misled_targets=misled or {},
+        stakes="丢掉渡船",
+        status=status,
+        introduced_chapter=1,
+    )
+
+
+def make_hook(hook_id, urgency, status="open"):
+    return OpenHook(
+        hook_id=hook_id,
+        description=hook_id,
+        urgency=urgency,
+        status=status,
+        introduced_chapter=1,
+    )
+
+
+def make_delta(target_id):
+    return StateDelta(
+        dimension="resource",
+        target_id=target_id,
+        before="握在手里",
+        after="交给守门人",
+        irreversible_reason="守门人已在众人面前封存。",
+    )
+
+
+def make_plan(chapter_no=2, *, planned_deltas=2):
+    return ChapterPlan(
+        chapter_no=chapter_no,
+        title_candidate="闸门下的账簿",
+        inherited_consequence="前章打开的闸门淹了码头并冲走守夜人的钥匙。",
+        core_conflict="用账簿交换开闸的许可",
+        conflict_tags=["交换许可", "公开问责"],
+        scenes=[
+            SceneCard(
+                scene_no=number,
+                location="码头",
+                cast_ids=["船主", "守门人"],
+                goal="赶在涨水前找到守门人",
+                obstacle="石阶被倒下的木桩封住",
+                turn="船主把账簿托出水面",
+                concrete_details=["裂开的账簿铜角"],
+                exit_state="守门人留下船主，放走船工",
+            )
+            for number in (1, 2, 3)
+        ],
+        planned_deltas=[
+            make_delta(f"筹码-{number}") for number in range(planned_deltas)
+        ],
+        ending_hook_type="物件变化",
+        ending_hook_final_beat="闸门下浮出一串仍系着红绳的钥匙。",
+    )
+
+
+def save_ledger(store, chapter_no, **values):
+    ledger = StateLedger(
+        book_id=BOOK,
+        current_chapter=chapter_no,
+        world_rules_summary="闸门只在白天打开。",
+        volume_arc_goal="查清沉船账目",
+        recent_conflict_tags=["追逃"],
+        **values,
+    )
+    store.save_ledger_snapshot(ledger)
+    return ledger
+
+
+def stored_spans(store, span):
+    return [record for (_, span_id), record in store._traces.items() if span_id == span]
+
+
+@pytest.fixture
+def store(tmp_path):
+    return InMemoryStoryStore(tmp_path / "workspace")
+
+
+def make_planner(store, fake):
+    return ConflictPlanner(
+        store, fake, ContextAssembler(store), PreFlightValidator(), CONFIG / "prompts"
+    )
+
+
+@pytest.mark.parametrize(
+    ("prose", "limit", "expected"),
+    [
+        (" 完整一段\n", 20, " 完整一段\n"),
+        ("开头多余字\n 完整末段", 8, " 完整末段"),
+        ("长长开头\n整段", 2, "整段"),
+        ("没有换行的尾部", 3, "的尾部"),
+        ("不丢掉末行\n", 4, "掉末行\n"),
+        ("保留原文", 0, ""),
+    ],
+)
+def test_extract_tail_prose_preserves_an_original_complete_paragraph_when_possible(
+    prose, limit, expected
+):
+    assert extract_tail_prose(prose, limit) == expected
+
+
+def test_planning_prompt_contains_exact_previous_raw_tail_and_recent_deltas(store):
+    characters = {
+        f"角色-{number}": make_character(f"角色-{number}", number)
+        for number in range(14)
+    }
+    hooks = {
+        "far": make_hook("far", "long_term"),
+        "closed": make_hook("closed", "immediate", "paid_off"),
+        "near": make_hook("near", "immediate"),
+        "arc": make_hook("arc", "arc"),
+    }
+    gaps = {
+        "kept": make_gap("kept", holders=["角色-13"]),
+        "partial": make_gap("partial", holders=["角色-12"], status="partially_exposed"),
+        "lost": make_gap("lost", holders=["角色-13"], status="resolved"),
+    }
+    save_ledger(store, 4, characters=characters, open_hooks=hooks, info_gaps=gaps)
+    save_ledger(store, 9, characters={"future": make_character("future", 9)})
+    for number in (1, 2, 3):
+        store.save_chapter_artifact(
+            BOOK,
+            number,
+            status="committed",
+            committed_deltas=[make_delta(f"已提交-{number}")],
+        )
+    tail = "　闸门内侧传来三声敲击。\n船主把木桩踢进了水里。"
+    store.save_chapter_artifact(
+        BOOK,
+        4,
+        status="drafted",
+        raw_prose="残余段落" * 500 + "\n" + tail,
+        committed_deltas=[make_delta("已提交-4")],
+    )
+    assert not store.is_plan_human_approved(BOOK, 4)
+    context = ContextAssembler(store).build_planning_context(BOOK, 5)
+    assert context.previous_chapter_tail == tail
+    assert [c.last_seen_chapter for c in context.active_characters] == list(
+        range(13, 1, -1)
+    )
+    assert [hook.hook_id for hook in context.open_hooks] == ["near", "arc", "far"]
+    assert {gap.gap_id for gap in context.active_info_gaps} == {"kept", "partial"}
+    assert [delta.target_id for delta in context.recent_deltas] == [
+        "已提交-2",
+        "已提交-3",
+        "已提交-4",
+    ]
+
+    plan = make_plan(5)
+    fake = FakeLLMClient([plan.model_dump_json()])
+    assert make_planner(store, fake).plan_chapter(BOOK, 5) == plan
+    system, user, temperature, json_mode, stage = fake.calls[0]
+    assert "<previous_chapter_tail>\n" + tail + "\n</previous_chapter_tail>" in user
+    assert "残余段落" not in user and "已提交-1" not in user and "future" not in user
+    assert all(
+        text in user for text in ("查清沉船账目", "已提交-2", "已提交-4", '"$defs"')
+    )
+    assert (temperature, json_mode, stage) == (0.45, True, "story_planning")
+    assert len(system) <= 1200
+    assert (
+        json.loads(user.split("## 目标 JSON Schema\n\n", 1)[1])
+        == ChapterPlan.model_json_schema()
+    )
+    assert store.get_latest_plan(BOOK, 5) == plan
+    assert not store.is_plan_human_approved(BOOK, 5)
+
+
+def test_scene_context_limits_cast_and_intersecting_gaps(store, tmp_path):
+    characters = {name: make_character(name, 1) for name in ("船主", "守门人", "船工")}
+    gaps = {
+        "持有": make_gap("持有", holders=["船主"]),
+        "被误导": make_gap("被误导", holders=["船工"], misled={"守门人": "账簿烧了"}),
+        "无关": make_gap("无关", holders=["船工"]),
+        "已解决": make_gap("已解决", holders=["船主"], status="resolved"),
+    }
+    save_ledger(store, 1, characters=characters, info_gaps=gaps)
+    style = tmp_path / "style_anchor.md"
+    style.write_text("样章\n\n“先开闸。”\n", encoding="utf-8")
+    context = ContextAssembler(store, style).build_scene_context(
+        BOOK,
+        2,
+        make_plan(),
+        2,
+        "上一场原文",
+        "下一场原文开头",
+    )
+    assert [character.char_id for character in context.active_characters] == [
+        "船主",
+        "守门人",
+    ]
+    assert {gap.gap_id for gap in context.active_info_gaps} == {"持有", "被误导"}
+    assert context.style_anchor == style.read_text(encoding="utf-8")
+    assert context.prev_scene_prose == "上一场原文"
+    assert context.next_scene_head == "下一场原文开头"
+    default = ContextAssembler(store).build_scene_context(
+        BOOK, 2, make_plan(), 1, "", ""
+    )
+    assert default.style_anchor == (CONFIG / "style_anchor.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_preflight_retries_with_precise_error_and_fenced_output_is_traced(store):
+    save_ledger(store, 1)
+    plan = make_plan()
+    fenced = (
+        "规划如下：\n\x60\x60\x60json\n"
+        + plan.model_dump_json()
+        + "\n\x60\x60\x60\n规划完毕。"
+    )
+    fake = FakeLLMClient(
+        responses_by_stage={
+            "story_planning": [
+                make_plan(planned_deltas=1).model_dump_json(),
+                LLMResponse(fenced, "fixture-model", 210, 88, 12.5),
+            ],
+        }
+    )
+    saved = make_planner(store, fake).plan_chapter(BOOK, 2)
+    assert saved == plan == parse_json_strict(fenced, ChapterPlan)
+    assert len(fake.calls) == 2
+    assert "planned_deltas：至少需要 2 条" in fake.calls[1][1]
+    assert store.get_plan(BOOK, 2, version=1) == saved
+    assert store.get_plan(BOOK, 2, version=2) is None
+    path = store.workspace_dir / BOOK / "ch02_plan.json"
+    assert ChapterPlan.model_validate_json(path.read_bytes()) == saved
+
+    calls = stored_spans(store, "call")
+    gates = stored_spans(store, "gate")
+    assert len({trace.trace_id for trace in calls}) == 2
+    assert [trace.stage for trace in calls] == ["story_planning", "story_planning"]
+    assert [trace.trace_id for trace in gates] == [trace.trace_id for trace in calls]
+    assert [trace.evidence["status"] for trace in gates] == ["rejected", "passed"]
+    assert calls[1].model == "fixture-model"
+    assert calls[1].evidence["prompt_tokens"] == 210
+    assert calls[1].evidence["completion_tokens"] == 88
+    assert calls[1].evidence["latency_ms"] == 12.5
+    assert gates[1].evidence["plan_version"] == 1
+
+
+def test_invalid_json_wrong_types_and_wrong_chapter_exhaust_the_gate_without_saving(
+    store,
+):
+    save_ledger(store, 1)
+    bad_type = (
+        make_plan().model_dump_json().replace('"chapter_no":2', '"chapter_no":"2"', 1)
+    )
+    fake = FakeLLMClient(['{"chapter_no":}', bad_type, make_plan(3).model_dump_json()])
+    with pytest.raises(PlanningGateError) as caught:
+        make_planner(store, fake).plan_chapter(BOOK, 2, max_retries=2)
+    error = caught.value
+    assert (error.book_id, error.chapter_no, error.attempts) == (BOOK, 2, 3)
+    assert [failure.phase for failure in error.failures] == [
+        "json",
+        "json",
+        "preflight",
+    ]
+    assert "JSON" in fake.calls[1][1] and "chapter_no" in fake.calls[2][1]
+    assert "chapter_no：目标为 2" in error.failures[-1].issues[-1]
+    assert store.get_latest_plan(BOOK, 2) is None
+    assert store.get_latest_plan(BOOK, 3) is None
+
+
+def test_port_exception_does_not_consume_another_attempt(store):
+    save_ledger(store, 1)
+    fake = FakeLLMClient()
+    with pytest.raises(RuntimeError, match="No fake response"):
+        make_planner(store, fake).plan_chapter(BOOK, 2)
+    assert len(fake.calls) == 1
+    assert stored_spans(store, "call")[0].evidence["outcome"] == "error"
+    assert store.get_latest_plan(BOOK, 2) is None
+
+
+def test_strict_parser_accepts_prose_framing_and_rejects_duplicate_keys_and_coercion():
+    plan = make_plan()
+    text = plan.model_dump_json()
+    assert parse_json_strict(f"下面为规划：\n{text}\n生成结束。", ChapterPlan) == plan
+    with pytest.raises(ValueError, match="chapter_no|duplicate"):
+        parse_json_strict('{"chapter_no":3,' + text[1:], ChapterPlan)
+    with pytest.raises(ValidationError):
+        parse_json_strict(
+            text.replace('"chapter_no":2', '"chapter_no":"2"', 1), ChapterPlan
+        )
+
+
+def test_provider_adapter_can_record_each_standalone_call_for_a_bound_chapter(store):
+    fake = FakeLLMClient(
+        [
+            LLMResponse("第一次响应", "fixture-model", 20, 7, 2),
+            LLMResponse("第二次响应", "fixture-model", 22, 9, 2),
+        ]
+    )
+
+    class FixtureProvider:
+        provider = "fake_provider"
+        capability_profile = SimpleNamespace(
+            control_level=ProviderControlLevel.FIXTURE_CONTROLLED
+        )
+
+        def invoke(self, request):
+            result = fake.complete(**request.request_payload)
+            return ProviderInvocationResult(
+                outcome="success",
+                handle=None,
+                evidence={
+                    "raw_output_text": result.text,
+                    "model_id": result.model,
+                    "usage": {
+                        "input_tokens": result.prompt_tokens,
+                        "output_tokens": result.completion_tokens,
+                    },
+                    "cost": {"amount": "0", "currency": "USD", "source": "fake"},
+                },
+                request_sent=False,
+            )
+
+    def bind(system, user, *, temperature, json_mode, stage):
+        ordinal = str(len(fake.calls) + 1)
+        return ProviderInvocationRequest(
+            provider=FixtureProvider.provider,
+            model="fixture-model",
+            capability="chapter.plan",
+            stage=stage,
+            stable_idempotency_key=f"key-{ordinal}",
+            request_payload=dict(
+                system=system,
+                user=user,
+                temperature=temperature,
+                json_mode=json_mode,
+                stage=stage,
+            ),
+            request_hash=f"request-{ordinal}",
+            timeout_seconds=1,
+            trace_id=f"provider-trace-{ordinal}",
+            correlation_id=f"correlation-{ordinal}",
+            operation_id=f"operation-{ordinal}",
+            external_effect_id=f"effect-{ordinal}",
+        )
+
+    client = ExistingProviderLLMAdapter(
+        FixtureProvider(), bind, store=store, book_id=BOOK, chapter_no=2
+    )
+    assert (
+        client.complete(
+            "责编", "一", temperature=0.45, json_mode=True, stage="story_planning"
+        ).text
+        == "第一次响应"
+    )
+    assert (
+        client.complete(
+            "责编", "二", temperature=0.45, json_mode=True, stage="story_planning"
+        ).text
+        == "第二次响应"
+    )
+    assert fake.calls == [
+        ("责编", "一", 0.45, True, "story_planning"),
+        ("责编", "二", 0.45, True, "story_planning"),
+    ]
+    records = stored_spans(store, "call")
+    assert len(records) == 2
+    assert len({record.trace_id for record in records}) == 2
+    assert {
+        (record.book_id, record.chapter_no, record.stage) for record in records
+    } == {(BOOK, 2, "story_planning")}
+    assert [record.evidence["provider_trace_id"] for record in records] == [
+        "provider-trace-1",
+        "provider-trace-2",
+    ]
+    assert [record.evidence["prompt_tokens"] for record in records] == [20, 22]
+    assert [record.evidence["completion_tokens"] for record in records] == [7, 9]
+    assert all(
+        record.model == "fixture-model" and record.evidence["latency_ms"] >= 0
+        for record in records
+    )
+    assert all(record.evidence["cost"]["amount"] == "0" for record in records)
+
+    with llm_trace_context(store, BOOK, 3):
+        with pytest.raises(ValueError, match="different book or chapter"):
+            client.complete(
+                "责编", "三", temperature=0.45, json_mode=True, stage="story_planning"
+            )
+    assert len(fake.calls) == len(stored_spans(store, "call")) == 2
