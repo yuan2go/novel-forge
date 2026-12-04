@@ -1,0 +1,309 @@
+"""CONSTRAINT: Local generation uses V2 traces; controlled environments require Provider admission."""
+
+import argparse
+import importlib
+import os
+import sys
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from novel_forge.infrastructure.environment import RuntimeEnvironment
+
+from .llm_port import (
+    ExistingProviderLLMAdapter,
+    LLMClient,
+    LLMResponse,
+    parse_json_strict,
+    provider_for_stage,
+)
+from .pipeline import DEFAULT_CONFIG, ChapterPipeline
+from .storage import PostgresStoryStore, StoryStore
+
+_MODEL_STEPS = {"plan", "draft", "patch-scene", "finalize", "run"}
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Novel Forge V2 chapter workflow")
+    parser.add_argument(
+        "--workspace", "--workspace-dir", type=Path, default=Path("workspace")
+    )
+    parser.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG)
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("init")
+    command.add_argument("book_id")
+    command.add_argument("brief_path", type=Path)
+    command.add_argument("--style-anchor", type=Path, required=True)
+    for name in ("plan", "draft", "patch-scene", "finalize", "run"):
+        command = commands.add_parser(name)
+        command.add_argument("book_id")
+        command.add_argument("chapter_no", type=int)
+        if name == "draft":
+            command.add_argument("--from-scene", type=int, default=1)
+            command.add_argument("--auto", action="store_true")
+        if name == "patch-scene":
+            command.add_argument("scene_no", type=int)
+            command.add_argument("--instruction", default="")
+            command.add_argument("--cascade", action="store_true")
+        if name == "run":
+            command.add_argument("--auto", action="store_true")
+        if name in {"finalize", "run"}:
+            command.add_argument(
+                "--no-auto-repair", action="store_true", help="跳过连续性自动修补"
+            )
+    command = commands.add_parser("rollback")
+    command.add_argument("book_id")
+    chapter = command.add_mutually_exclusive_group(required=True)
+    chapter.add_argument("chapter_no", type=int, nargs="?")
+    chapter.add_argument("--to-chapter", type=int)
+    command = commands.add_parser("export")
+    command.add_argument("book_id")
+    command.add_argument("out_dir", type=Path)
+    command.add_argument("--accepted-workspaces", type=Path)
+    return parser
+
+
+class _ProseResponse(BaseModel):
+    prose: str
+
+
+class _JsonTransportClient:
+    """COMPATIBILITY: Existing OpenAI and DeepSeek transports return JSON objects."""
+
+    def __init__(self, adapter: ExistingProviderLLMAdapter) -> None:
+        self._adapter = adapter
+        self.provider = adapter.provider
+
+    def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float,
+        json_mode: bool = False,
+        stage: str = "",
+    ) -> LLMResponse:
+        if json_mode:
+            return self._adapter.complete(
+                system,
+                user,
+                temperature=temperature,
+                json_mode=True,
+                stage=stage,
+            )
+        response = self._adapter.complete(
+            system
+            + '\n传输格式为 JSON 对象。将要求的完整正文放在字符串字段 "prose" 中。',
+            user,
+            temperature=temperature,
+            json_mode=True,
+            stage=stage,
+        )
+        return replace(
+            response, text=parse_json_strict(response.text, _ProseResponse).prose
+        )
+
+
+class _StageProviderClient:
+    def __init__(self, store: StoryStore) -> None:
+        self._store = store
+        self._environment = RuntimeEnvironment.parse(
+            os.environ.get("NOVEL_FORGE_ENVIRONMENT", "development")
+        )
+        self._binder = None
+        self._clients: dict[str, LLMClient] = {}
+        reference = os.environ.get("NOVEL_FORGE_V2_REQUEST_BINDER", "").strip()
+        if reference or self._environment.controlled:
+            module_name, separator, attribute = reference.partition(":")
+            if not separator or not module_name or not attribute:
+                raise ValueError(
+                    "请将 NOVEL_FORGE_V2_REQUEST_BINDER 设为已获准的 Provider 请求绑定器 module:callable。"
+                )
+            self._binder = getattr(
+                importlib.import_module(module_name), attribute, None
+            )
+            if not callable(self._binder):
+                raise ValueError("NOVEL_FORGE_V2_REQUEST_BINDER 必须解析为可调用对象。")
+
+    def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float,
+        json_mode: bool = False,
+        stage: str = "",
+    ) -> LLMResponse:
+        from novel_forge.modules.provider_control.composition import (
+            build_provider_adapter_registry,
+        )
+
+        provider = provider_for_stage(stage)
+        if provider not in {"openai", "deepseek"} and not (
+            provider == "codex-cli" and self._binder is not None
+        ):
+            raise ValueError(
+                "请将 NOVEL_FORGE_PLANNING_PROVIDER 或 NOVEL_FORGE_MODEL_PROVIDER 设为 openai 或 deepseek。"
+            )
+        if provider not in self._clients:
+            registry = build_provider_adapter_registry(
+                environment=self._environment,
+                provider_ids={provider},
+            )
+            adapter = ExistingProviderLLMAdapter(
+                registry.resolve(provider), self._binder, store=self._store
+            )
+            self._clients[provider] = (
+                adapter if self._binder is None else _JsonTransportClient(adapter)
+            )
+        return self._clients[provider].complete(
+            system, user, temperature=temperature, json_mode=json_mode, stage=stage
+        )
+
+
+@dataclass(slots=True)
+class _StageUsage:
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    unmeasured_calls: int = 0
+
+
+def _print_llm_summary(store: StoryStore, book_id: str, chapter_no: int) -> None:
+    try:
+        calls = store.get_llm_calls(book_id, chapter_no)
+    except Exception as error:
+        print(f"本章 LLM 汇总不可用（{type(error).__name__}）。", file=sys.stderr)
+        return
+    by_stage: dict[str, _StageUsage] = defaultdict(_StageUsage)
+    for stage, evidence in calls:
+        usage = by_stage[stage]
+        usage.calls += 1
+        tokens_in = evidence.get("prompt_tokens")
+        tokens_out = evidence.get("completion_tokens")
+        usage.input_tokens += tokens_in if type(tokens_in) is int else 0
+        usage.output_tokens += tokens_out if type(tokens_out) is int else 0
+        if type(tokens_in) is not int or type(tokens_out) is not int:
+            usage.unmeasured_calls += 1
+    for stage, usage in sorted(by_stage.items()):
+        print(
+            f"  {stage}  {usage.calls} 次，已记 Token {usage.input_tokens + usage.output_tokens}"
+            f"（输入 {usage.input_tokens}，输出 {usage.output_tokens}）"
+            + (
+                f"，未完整计量 {usage.unmeasured_calls} 次"
+                if usage.unmeasured_calls
+                else ""
+            )
+        )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    store: StoryStore | None = None,
+    llm: LLMClient | None = None,
+    input_fn: Callable[[str], str] = input,
+) -> int:
+    args = make_parser().parse_args(argv)
+    try:
+        if store is None:
+            dsn = os.environ.get("NOVEL_FORGE_DATABASE_URL", "").strip()
+            if not dsn:
+                raise ValueError(
+                    "请设置 NOVEL_FORGE_DATABASE_URL 指向 PostgreSQL。"
+                    "可先设置 NOVEL_FORGE_POSTGRES_TEST_DATABASE 和 NOVEL_FORGE_QUALIFICATION_RUN_ID，"
+                    "再运行 docker compose -f compose.postgres-test.yml up -d --wait，"
+                    "通过 docker compose -f compose.postgres-test.yml port authority-postgres-test 5432 查看端口。"
+                )
+            store = PostgresStoryStore(dsn, args.workspace)
+        store.ensure_schema()
+        if args.command in _MODEL_STEPS and llm is None:
+            llm = _StageProviderClient(store)
+        pipeline = ChapterPipeline(store, llm, config_dir=args.config_dir)
+        book_id = args.book_id
+        match args.command:
+            case "init":
+                pipeline.init_book(book_id, args.brief_path, args.style_anchor)
+                print(f"{book_id} 已初始化第 0 章。")
+            case "plan":
+                plan = pipeline.plan(book_id, args.chapter_no)
+                print(plan.model_dump_json(indent=2))
+            case "draft":
+                drafts = pipeline.draft(
+                    book_id,
+                    args.chapter_no,
+                    reread=not args.auto,
+                    from_scene_no=args.from_scene,
+                )
+                print(f"第 {args.chapter_no} 章已保存 {len(drafts)} 场草稿。")
+            case "patch-scene":
+                draft = pipeline.patch_scene(
+                    book_id,
+                    args.chapter_no,
+                    args.scene_no,
+                    args.instruction,
+                    cascade=args.cascade,
+                )
+                print(f"第 {draft.scene_no} 场已保存第 {draft.version} 版。")
+            case "finalize":
+                ledger = pipeline.finalize(
+                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                )
+                print(f"第 {ledger.current_chapter} 章已入账。")
+            case "run":
+                existing = store.get_chapter_artifact(book_id, args.chapter_no)
+                if existing is None or existing.status != "committed":
+                    plan = store.get_latest_plan(book_id, args.chapter_no)
+                    if plan is None:
+                        plan = pipeline.plan(book_id, args.chapter_no)
+                    if not args.auto:
+                        mirror = store.workspace_dir or args.workspace.resolve()
+                        path = mirror / book_id / f"ch{args.chapter_no:02d}_plan.json"
+                        print(
+                            f"第 {args.chapter_no} 章《{plan.title_candidate}》 {plan.core_conflict}"
+                        )
+                        for scene in plan.scenes:
+                            print(
+                                f"  {scene.scene_no}. {scene.goal} / {scene.obstacle} / {scene.turn}"
+                            )
+                        print(path)
+                        input_fn(f"请检查或编辑 {path}，按回车后重读规划并开始写作。")
+                    pipeline.draft(book_id, args.chapter_no, reread=not args.auto)
+                ledger = pipeline.finalize(
+                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                )
+                print(f"第 {ledger.current_chapter} 章已入账。")
+            case "rollback":
+                chapter_no = (
+                    args.to_chapter if args.to_chapter is not None else args.chapter_no
+                )
+                pipeline.rollback(book_id, chapter_no)
+                print(f"已回退到第 {chapter_no} 章。")
+            case "export":
+                print(
+                    pipeline.export_book(
+                        book_id,
+                        args.out_dir,
+                        accepted_workspaces=args.accepted_workspaces,
+                    )
+                )
+        if args.command in {"run", "finalize"}:
+            _print_llm_summary(store, book_id, args.chapter_no)
+    except (
+        ValueError,
+        LookupError,
+        RuntimeError,
+        ImportError,
+        OSError,
+        EOFError,
+    ) as error:
+        print(f"未完成：{error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
