@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ChapterStatus = Literal["planned", "drafted", "polished", "committed"]
 
@@ -96,9 +96,19 @@ class SceneDraft(BaseModel):
 class AuditIssue(BaseModel):
     severity: Literal["info", "warn", "critical_continuity"]
     category: str
-    scene_no: int | None
+    scene_no: int | None = None
     excerpt: str
     suggestion: str
+
+    @field_validator("scene_no", mode="before")
+    @classmethod
+    def _usable_scene_number(cls, value: object) -> int | None:
+        return value if type(value) is int else None
+
+
+class AuditRepair(BaseModel):
+    auto_patched_scenes: list[int] = Field(default_factory=list)
+    warnings: list[AuditIssue] = Field(default_factory=list)
 
 
 class LedgerPatch(BaseModel):
@@ -117,4 +127,5 @@ class ChapterArtifact(BaseModel):
     raw_prose: str | None = None
     polished_prose: str | None = None
     audit_issues: list[AuditIssue] = Field(default_factory=list)
+    auto_repair: AuditRepair | None = None
     committed_deltas: list[StateDelta] = Field(default_factory=list)

@@ -1,6 +1,7 @@
 """INVARIANT: Only complete, fresh scene drafts can advance the V2 chapter ledger."""
 
 import json
+from collections import defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -8,13 +9,31 @@ from .context_assembler import ContextAssembler
 from .delta_extractor import StateDeltaExtractor
 from .dual_editor import ContinuityAuditor, ProsePolisher
 from .llm_port import LLMClient, text_digest
-from .models import ChapterPlan, SceneDraft, StateLedger
+from .models import AuditIssue, AuditRepair, ChapterPlan, SceneDraft, StateLedger
 from .planner import ConflictPlanner
 from .relay_writer import SceneRelayWriter
-from .storage import StoryStore
+from .storage import SceneDraftConflictError, StoryStore
 from .validator import PreFlightValidator
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "config" / "v2_lean"
+_AUTO_REPAIR_SCENE_LIMIT = 2
+
+
+def _audit_prose(drafts: list[SceneDraft]) -> str:
+    return "\n\n".join(
+        f'<scene scene_no="{draft.scene_no}">\n{draft.prose}\n</scene>'
+        for draft in drafts
+    )
+
+
+def _repair_warning(issue: AuditIssue, category: str, reason: str) -> AuditIssue:
+    return issue.model_copy(
+        update={
+            "severity": "warn",
+            "category": category,
+            "suggestion": f"{reason} {issue.suggestion}",
+        }
+    )
 
 
 def _brief_ledger(book_id: str, path: Path) -> StateLedger:
@@ -253,13 +272,78 @@ class ChapterPipeline:
         finally:
             self._sync_working(book_id, plan, before)
 
-    def finalize(self, book_id: str, chapter_no: int) -> StateLedger:
+    def _repair_critical_issues(
+        self,
+        book_id: str,
+        plan: ChapterPlan,
+        drafts: list[SceneDraft],
+        writer: SceneRelayWriter,
+        critical: list[AuditIssue],
+    ) -> AuditRepair:
+        repair = AuditRepair()
+        grouped: dict[int, list[AuditIssue]] = defaultdict(list)
+        for issue in critical:
+            scene_no = issue.scene_no
+            if scene_no is not None and 1 <= scene_no <= len(drafts):
+                grouped[scene_no].append(issue)
+            else:
+                repair.warnings.append(
+                    _repair_warning(issue, "unlocated", "场号无效，未自动修补。")
+                )
+
+        ranked = sorted(grouped, key=lambda no: (-len(grouped[no]), no))
+        for scene_no in ranked[_AUTO_REPAIR_SCENE_LIMIT:]:
+            repair.warnings.extend(
+                _repair_warning(issue, "scene_limit", "超出本章自动修补上限。")
+                for issue in grouped[scene_no]
+            )
+        for scene_no in sorted(ranked[:_AUTO_REPAIR_SCENE_LIMIT]):
+            issues = grouped[scene_no]
+            edits = "\n".join(
+                f"- 原文：{issue.excerpt}\n  修订：{issue.suggestion}"
+                for issue in issues
+            )
+            try:
+                patched = writer.patch_scene(
+                    book_id,
+                    plan.chapter_no,
+                    scene_no,
+                    author_instruction=(
+                        "只修补下列连续性问题，保留其他情节和与相邻两场衔接的事实。\n"
+                        + edits
+                    ),
+                    plan=plan,
+                    cascade=False,
+                    preserve_following=True,
+                    expected_drafts=drafts,
+                )
+            except Exception as error:
+                repair.warnings.extend(
+                    _repair_warning(
+                        issue,
+                        "patch_failed",
+                        f"自动修补失败（{type(error).__name__}）。",
+                    )
+                    for issue in issues
+                )
+            else:
+                drafts[scene_no - 1] = patched
+                repair.auto_patched_scenes.append(scene_no)
+        return repair
+
+    def finalize(
+        self, book_id: str, chapter_no: int, *, auto_repair: bool = True
+    ) -> StateLedger:
         existing = self.store.get_ledger(book_id, chapter_no)
-        if existing is not None and chapter_no > 0:
-            artifact = self.store.get_chapter_artifact(book_id, chapter_no)
-            if artifact is not None and artifact.status == "committed":
-                self.store.sync_chapter_mirrors(book_id, chapter_no)
-                return existing
+        artifact = self.store.get_chapter_artifact(book_id, chapter_no)
+        if (
+            existing is not None
+            and chapter_no > 0
+            and artifact is not None
+            and artifact.status == "committed"
+        ):
+            self.store.sync_chapter_mirrors(book_id, chapter_no)
+            return existing
         plan = self._checked_plan(book_id, chapter_no)
         prior = self._frontier(book_id, chapter_no)
         drafts = self.store.get_scene_drafts(book_id, chapter_no)
@@ -267,11 +351,59 @@ class ChapterPipeline:
         if raw is None:
             raise ValueError("请先补齐本章全部场景并重写已失效草稿。")
         client = self._client()
+        auditor = ContinuityAuditor(self.store, client, self._prompts_dir)
+        repair = None
+        if (
+            artifact is not None
+            and artifact.status == "drafted"
+            and artifact.raw_prose == raw
+            and artifact.auto_repair is not None
+        ):
+            issues, repair = artifact.audit_issues, artifact.auto_repair
+        else:
+            issues = auditor.audit(book_id, plan, prior, _audit_prose(drafts))
+            critical = [
+                issue for issue in issues if issue.severity == "critical_continuity"
+            ]
+            if auto_repair and critical:
+                writer = SceneRelayWriter(
+                    self.store, client, self._assembler(book_id), self._prompts_dir
+                )
+                repair = self._repair_critical_issues(
+                    book_id, plan, drafts, writer, critical
+                )
+                if repair.auto_patched_scenes:
+                    raw = "\n\n".join(draft.prose for draft in drafts)
+                    residual = auditor.audit(book_id, plan, prior, _audit_prose(drafts))
+                    repair.warnings.extend(
+                        _repair_warning(issue, "residual", "修补后仍有连续性问题。")
+                        if issue.severity == "critical_continuity"
+                        else issue
+                        for issue in residual
+                        if issue.severity != "info"
+                    )
+                # WHY: Retain the completed repair phase if polishing or extraction needs a retry.
+                try:
+                    self.store.save_chapter_artifact(
+                        book_id,
+                        chapter_no,
+                        status="drafted",
+                        raw_prose=raw,
+                        audit_issues=issues,
+                        auto_repair=repair,
+                        expected_drafts=drafts,
+                    )
+                except (OSError, SceneDraftConflictError) as error:
+                    repair.warnings.append(
+                        AuditIssue(
+                            severity="warn",
+                            category="repair_checkpoint",
+                            excerpt="",
+                            suggestion=f"未能同步修补工作稿（{type(error).__name__}）。",
+                        )
+                    )
         final = ProsePolisher(self.store, client, self._prompts_dir).polish(
             book_id, plan, raw
-        )
-        issues = ContinuityAuditor(self.store, client, self._prompts_dir).audit(
-            book_id, plan, prior, final
         )
         return StateDeltaExtractor(
             self.store, client, self._prompts_dir
@@ -281,6 +413,7 @@ class ChapterPipeline:
             final,
             raw_prose=raw,
             audit_issues=issues,
+            auto_repair=repair,
             expected_drafts=drafts,
             expected_ledger=prior,
         )
@@ -350,6 +483,11 @@ class ChapterPipeline:
                             issue.model_dump(mode="json")
                             for issue in artifact.audit_issues
                         ],
+                        "auto_repair": (
+                            artifact.auto_repair.model_dump(mode="json")
+                            if artifact.auto_repair is not None
+                            else None
+                        ),
                     },
                 }
             rows.append(row)

@@ -84,10 +84,10 @@ def test_relay_reads_previous_working_chapter_and_passes_exact_scene_prose(store
         raw_prose="上一段的文字" * 450 + "\n" + chapter_tail,
     )
     prose = [
-        "　他提起铁钩。\n\n“先别走。”\r\n",
-        "船工系紧缆绳。",
+        "潮水刚淹过第一阶。\n\n　他提起铁钩。\r\n \r\n“先别走。”\r\n",
+        "船工系紧缆绳。\n他把铜锁遗在踏板上。\n渡工离开了码头。",
         "绳扣落进水里。",
-        "铁链另一头拖出了一只空箱。",
+        "铁链绷直，水下浮出一只开着盖的箱子。",
     ]
     fake = FakeLLMClient(prose)
     result = writer(store, fake).relay_chapter(BOOK, CHAPTER)
@@ -103,6 +103,26 @@ def test_relay_reads_previous_working_chapter_and_passes_exact_scene_prose(store
     assert "上一段的文字" not in fake.calls[0][1]
     assert STYLE_ANCHOR.read_text(encoding="utf-8") in fake.calls[0][1]
     assert "铁链另一头拖出了一只空箱。" in fake.calls[-1][1]
+    assert "铁链另一头拖出了一只空箱。" not in result[-1].prose
+    assert "【必须无缝承接的当前物理现场】" not in fake.calls[0][1]
+    for call, expected in zip(
+        fake.calls[1:],
+        [
+            "　他提起铁钩。\n\n“先别走。”",
+            "他把铜锁遗在踏板上。\n\n渡工离开了码头。",
+            prose[2],
+        ],
+        strict=True,
+    ):
+        system, user, *_ = call
+        assert "【必须无缝承接的当前物理现场】" in user
+        assert f"<physical_scene_anchor>\n{expected}\n</physical_scene_anchor>" in user
+        assert "已写出的物理事实优先于场景卡预设" in system
+        assert "1～2 句" in system and "逐字一致" in system
+    system, user, *_ = fake.calls[-1]
+    assert "自然融入结尾动作与对白中完成收笔" in system
+    assert "禁止照抄或另附钩子概括" in user
+    assert "\n\n## 章末落点\n\n" not in user
     calls = [record for (_, span), record in store._traces.items() if span == "call"]
     assert [record.evidence["scene_no"] for record in calls] == [1, 2, 3, 4]
 
@@ -250,13 +270,23 @@ def test_patch_prompt_bounds_neighbors(store):
     assert "截去前文" not in prompt and "截去后文" not in prompt
 
 
-def test_last_scene_rejects_prose_after_ending_beat(store):
-    drafts = seed_drafts(store)
-    beat = store.get_latest_plan(BOOK, CHAPTER).ending_hook_final_beat
-    fake = FakeLLMClient([beat + "他们随后离开。"])
-    with pytest.raises(ValueError, match="ending_hook_final_beat"):
-        writer(store, fake).patch_scene(BOOK, CHAPTER, 4)
-    assert store.get_scene_drafts(BOOK, CHAPTER) == drafts
+def test_last_scene_patch_and_polish_keep_the_model_ending_without_appending_hook(
+    store,
+):
+    seed_drafts(store)
+    plan = store.get_latest_plan(BOOK, CHAPTER)
+    patched_prose = "船工走过堤顶。\n\n堤外，铁链拖出一只敞开的箱子。"
+    refined = "船工翻过堤顶。堤外，一只开口的空箱被铁链拖出水面。"
+    fake = FakeLLMClient([patched_prose, refined])
+    draft = writer(store, fake).patch_scene(BOOK, CHAPTER, 4)
+    assert draft.prose == patched_prose
+    raw = patched_prose + "\n\n" + plan.ending_hook_final_beat
+    result = ProsePolisher(store, fake).polish(BOOK, plan, raw)
+    assert result == refined and plan.ending_hook_final_beat not in result
+    system, user, *_ = fake.calls[1]
+    assert "严禁逐字照抄或硬追加 ending_hook_final_beat" in system
+    assert "末尾两段" in user and "人物位置倒退" in user
+    assert user.count(plan.ending_hook_final_beat) == 1
 
 
 def test_editor_warning_and_final_prose_delta_committed_together(store):

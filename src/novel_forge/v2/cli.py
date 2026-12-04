@@ -4,8 +4,9 @@ import argparse
 import importlib
 import os
 import sys
+from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -49,6 +50,10 @@ def make_parser() -> argparse.ArgumentParser:
             command.add_argument("--cascade", action="store_true")
         if name == "run":
             command.add_argument("--auto", action="store_true")
+        if name in {"finalize", "run"}:
+            command.add_argument(
+                "--no-auto-repair", action="store_true", help="跳过连续性自动修补"
+            )
     command = commands.add_parser("rollback")
     command.add_argument("book_id")
     chapter = command.add_mutually_exclusive_group(required=True)
@@ -159,6 +164,42 @@ class _StageProviderClient:
         )
 
 
+@dataclass(slots=True)
+class _StageUsage:
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    unmeasured_calls: int = 0
+
+
+def _print_llm_summary(store: StoryStore, book_id: str, chapter_no: int) -> None:
+    try:
+        calls = store.get_llm_calls(book_id, chapter_no)
+    except Exception as error:
+        print(f"本章 LLM 汇总不可用（{type(error).__name__}）。", file=sys.stderr)
+        return
+    by_stage: dict[str, _StageUsage] = defaultdict(_StageUsage)
+    for stage, evidence in calls:
+        usage = by_stage[stage]
+        usage.calls += 1
+        tokens_in = evidence.get("prompt_tokens")
+        tokens_out = evidence.get("completion_tokens")
+        usage.input_tokens += tokens_in if type(tokens_in) is int else 0
+        usage.output_tokens += tokens_out if type(tokens_out) is int else 0
+        if type(tokens_in) is not int or type(tokens_out) is not int:
+            usage.unmeasured_calls += 1
+    for stage, usage in sorted(by_stage.items()):
+        print(
+            f"  {stage}  {usage.calls} 次，已记 Token {usage.input_tokens + usage.output_tokens}"
+            f"（输入 {usage.input_tokens}，输出 {usage.output_tokens}）"
+            + (
+                f"，未完整计量 {usage.unmeasured_calls} 次"
+                if usage.unmeasured_calls
+                else ""
+            )
+        )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -208,7 +249,9 @@ def main(
                 )
                 print(f"第 {draft.scene_no} 场已保存第 {draft.version} 版。")
             case "finalize":
-                ledger = pipeline.finalize(book_id, args.chapter_no)
+                ledger = pipeline.finalize(
+                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                )
                 print(f"第 {ledger.current_chapter} 章已入账。")
             case "run":
                 existing = store.get_chapter_artifact(book_id, args.chapter_no)
@@ -229,7 +272,9 @@ def main(
                         print(path)
                         input_fn(f"请检查或编辑 {path}，按回车后重读规划并开始写作。")
                     pipeline.draft(book_id, args.chapter_no, reread=not args.auto)
-                ledger = pipeline.finalize(book_id, args.chapter_no)
+                ledger = pipeline.finalize(
+                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                )
                 print(f"第 {ledger.current_chapter} 章已入账。")
             case "rollback":
                 chapter_no = (
@@ -245,6 +290,8 @@ def main(
                         accepted_workspaces=args.accepted_workspaces,
                     )
                 )
+        if args.command in {"run", "finalize"}:
+            _print_llm_summary(store, book_id, args.chapter_no)
     except (
         ValueError,
         LookupError,

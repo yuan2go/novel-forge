@@ -1,5 +1,6 @@
 """CONSTRAINT: V2 writing context comes from the book's ledger, working prose, and local style anchor."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,17 @@ def extract_tail_prose(prose: str, max_chars: int = 1500) -> str:
     return prose[start:]
 
 
+def _last_two_paragraphs(prose: str) -> str:
+    paragraphs = [
+        paragraph
+        for paragraph in re.split(r"\n[^\S\n]*\n+", "\n".join(prose.splitlines()))
+        if paragraph.strip()
+    ]
+    if len(paragraphs) == 1:
+        paragraphs = [line for line in paragraphs[0].splitlines() if line.strip()]
+    return "\n\n".join(paragraphs[-2:])
+
+
 @dataclass(frozen=True, slots=True)
 class PlanningContext:
     book_id: str
@@ -60,6 +72,7 @@ class SceneContext:
     active_characters: list[CharacterState]
     active_info_gaps: list[InformationGap]
     prev_scene_prose: str
+    physical_scene_anchor: str
     next_scene_head: str
     style_anchor: str
 
@@ -173,6 +186,9 @@ class ContextAssembler:
             active_characters=characters,
             active_info_gaps=gaps,
             prev_scene_prose=prev_scene_prose,
+            physical_scene_anchor=(
+                _last_two_paragraphs(prev_scene_prose) if scene_no > 1 else ""
+            ),
             next_scene_head=next_scene_head,
             style_anchor=self._style_anchor_path.read_text(encoding="utf-8-sig"),
         )

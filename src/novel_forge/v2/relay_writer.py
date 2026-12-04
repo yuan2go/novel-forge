@@ -1,6 +1,7 @@
 """INVARIANT: Each scene draft inherits the stored prose immediately before it."""
 
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .storage import SceneDraftConflictError, StoryStore
 
 _PATCH_PREVIOUS_CHARS = 800
 _PATCH_NEXT_CHARS = 300
+_LOGGER = logging.getLogger(__name__)
 
 
 def _current_draft(drafts: Sequence[SceneDraft], scene_no: int) -> SceneDraft | None:
@@ -38,8 +40,16 @@ def _render_scene(
         "core_conflict": plan.core_conflict,
     }
     ending = (
-        "\n\n## 章末落点\n\n" + plan.ending_hook_final_beat
+        "\n\n## 末场悬念意图（ending_hook_final_beat）\n\n"
+        + plan.ending_hook_final_beat
         if context.scene_no == plan.scenes[-1].scene_no
+        else ""
+    )
+    physical_anchor = (
+        "\n\n## 【必须无缝承接的当前物理现场】\n\n"
+        "以下前场尾段记载的已发生事实优先于本场场景卡预设。\n\n"
+        f"<physical_scene_anchor>\n{context.physical_scene_anchor}\n</physical_scene_anchor>"
+        if context.physical_scene_anchor
         else ""
     )
     revision = (
@@ -48,12 +58,19 @@ def _render_scene(
         if original is not None
         else ""
     )
+    # COMPATIBILITY: Existing custom prompt directories may still use the writer pair.
+    prompt_name = (
+        "scene_writer"
+        if (prompts_dir / "scene_writer_system.md").is_file()
+        else "writer"
+    )
     return render_prompt(
         prompts_dir,
-        "writer",
+        prompt_name,
         scene_input=json.dumps(scene_input, ensure_ascii=False, indent=2),
         style_anchor=context.style_anchor,
         previous_prose=context.prev_scene_prose,
+        physical_anchor=physical_anchor,
         next_scene_head=context.next_scene_head,
         ending=ending,
         revision=revision,
@@ -137,12 +154,18 @@ class SceneRelayWriter:
         plan: ChapterPlan | None = None,
         updated_scene_card: SceneCard | None = None,
         cascade: bool = False,
+        preserve_following: bool = False,
+        expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft:
-        """Save one new scene revision and invalidate dependent latest drafts."""
+        """Save one revision, preserving neighbors for a boundary-constrained repair."""
         plan = self._resolve_plan(book_id, chapter_no, plan)
         if not 1 <= scene_no <= len(plan.scenes):
             raise ValueError("scene_no 必须指向本章场景。")
+        if preserve_following and cascade:
+            raise ValueError("局部修补必须保留后续场景。")
         stored = self._store.get_scene_drafts(book_id, chapter_no)
+        if expected_drafts is not None and stored != list(expected_drafts):
+            raise SceneDraftConflictError("核查使用的场景草稿已变化。")
         original = _current_draft(stored, scene_no)
         if original is None:
             raise LookupError(f"第 {scene_no} 场缺少可重写的草稿。")
@@ -160,6 +183,7 @@ class SceneRelayWriter:
             original=original,
             author_instruction=author_instruction,
             include_next=not cascade,
+            invalidate_following=not preserve_following,
         )
         if cascade:
             drafts = (
@@ -191,6 +215,7 @@ class SceneRelayWriter:
         original: SceneDraft | None = None,
         author_instruction: str = "",
         include_next: bool = False,
+        invalidate_following: bool = True,
     ) -> SceneDraft:
         chapter_no = plan.chapter_no
         previous = _current_draft(stored, scene_no - 1)
@@ -268,22 +293,13 @@ class SceneRelayWriter:
                     stage, {"status": "rejected", "reason": "empty_prose"}
                 )
                 raise ValueError(f"第 {scene_no} 场返回空白正文。")
-            if scene_no == len(plan.scenes) and not response.text.rstrip().endswith(
-                plan.ending_hook_final_beat.strip()
-            ):
-                trace.record_gate(
-                    stage, {"status": "rejected", "reason": "missing_final_beat"}
-                )
-                raise ValueError(
-                    f"第 {scene_no} 场必须以 ending_hook_final_beat 原句结束。"
-                )
             try:
                 draft = self._store.save_scene_draft(
                     book_id,
                     chapter_no,
                     scene_no,
                     response.text,
-                    invalidate_following=True,
+                    invalidate_following=invalidate_following,
                     expected_drafts=stored,
                 )
             except SceneDraftConflictError:
@@ -291,12 +307,24 @@ class SceneRelayWriter:
                     stage, {"status": "rejected", "reason": "draft_context_changed"}
                 )
                 raise
-            trace.record_gate(
-                stage,
-                {
-                    "status": "passed",
-                    "scene_version": draft.version,
-                    "output_ref": f"{output_ref}/{draft.version}",
-                },
-            )
+            try:
+                trace.record_gate(
+                    stage,
+                    {
+                        "status": "passed",
+                        "scene_version": draft.version,
+                        "output_ref": f"{output_ref}/{draft.version}",
+                    },
+                )
+            except Exception as error:
+                if invalidate_following:
+                    raise
+                # INVARIANT: A recorded call and saved local repair survive a missing gate span.
+                _LOGGER.warning(
+                    "Could not record gate for scene repair %s/%s/%s (%s)",
+                    book_id,
+                    chapter_no,
+                    scene_no,
+                    type(error).__name__,
+                )
             return draft

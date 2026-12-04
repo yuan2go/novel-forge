@@ -8,6 +8,7 @@ from typing import TypeVar
 from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
 from .models import (
     AuditIssue,
+    AuditRepair,
     ChapterArtifact,
     ChapterPlan,
     LedgerPatch,
@@ -92,6 +93,7 @@ class StateDeltaExtractor:
         *,
         raw_prose: str | None = None,
         audit_issues: Sequence[AuditIssue] = (),
+        auto_repair: AuditRepair | None = None,
         expected_drafts: Sequence[SceneDraft] | None = None,
         expected_ledger: StateLedger | None = None,
     ) -> StateLedger:
@@ -142,6 +144,7 @@ class StateDeltaExtractor:
                 raw_prose=raw_prose,
                 polished_prose=final_prose,
                 audit_issues=list(audit_issues),
+                auto_repair=auto_repair,
                 committed_deltas=patch.committed_deltas,
             )
             self._store.commit_chapter(

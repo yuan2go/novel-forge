@@ -7,6 +7,7 @@ import stat
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
@@ -17,6 +18,7 @@ from pydantic import BaseModel, JsonValue
 
 from .models import (
     AuditIssue,
+    AuditRepair,
     ChapterArtifact,
     ChapterPlan,
     ChapterStatus,
@@ -97,6 +99,7 @@ class StoryStore(Protocol):
         raw_prose: str | None = None,
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
+        auto_repair: AuditRepair | None = None,
         committed_deltas: list[StateDelta] | None = None,
         expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None: ...
@@ -124,6 +127,9 @@ class StoryStore(Protocol):
         model: str,
         evidence: dict[str, JsonValue],
     ) -> None: ...
+    def get_llm_calls(
+        self, book_id: str, chapter_no: int
+    ) -> list[tuple[str, dict[str, JsonValue]]]: ...
     def rollback_to_chapter(self, book_id: str, chapter_no: int) -> None: ...
     def sync_chapter_mirrors(self, book_id: str, chapter_no: int) -> None: ...
 
@@ -599,6 +605,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         raw_prose: str | None = None,
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
+        auto_repair: AuditRepair | None = None,
         committed_deltas: list[StateDelta] | None = None,
         expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None:
@@ -609,6 +616,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             raw_prose=raw_prose,
             polished_prose=polished_prose,
             audit_issues=audit_issues or [],
+            auto_repair=auto_repair,
             committed_deltas=committed_deltas or [],
         ).model_copy(deep=True)
         with self._lock:
@@ -692,6 +700,18 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         with self._lock:
             existing = self._traces.setdefault((trace.trace_id, trace.span_id), trace)
             trace.assert_same_record(existing)
+
+    def get_llm_calls(
+        self, book_id: str, chapter_no: int
+    ) -> list[tuple[str, dict[str, JsonValue]]]:
+        with self._lock:
+            return [
+                (trace.stage, deepcopy(trace.evidence))
+                for trace in self._traces.values()
+                if trace.book_id == book_id
+                and trace.chapter_no == chapter_no
+                and trace.span_id == "call"
+            ]
 
     def rollback_to_chapter(self, book_id: str, chapter_no: int) -> None:
         directory = self._book_directory(book_id)
@@ -1093,6 +1113,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         raw_prose: str | None = None,
         polished_prose: str | None = None,
         audit_issues: list[AuditIssue] | None = None,
+        auto_repair: AuditRepair | None = None,
         committed_deltas: list[StateDelta] | None = None,
         expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> None:
@@ -1103,6 +1124,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
             raw_prose=raw_prose,
             polished_prose=polished_prose,
             audit_issues=audit_issues or [],
+            auto_repair=auto_repair,
             committed_deltas=committed_deltas or [],
         )
         with self._book_connection(book_id) as db:
@@ -1131,6 +1153,10 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         artifact: ChapterArtifact,
     ) -> None:
         payload = artifact.model_dump(mode="json")
+        issues = payload["audit_issues"]
+        # COMPATIBILITY: The audit JSONB remains an array of issues readable by old decoders.
+        if issues and artifact.auto_repair is not None:
+            issues[0]["auto_repair"] = payload["auto_repair"]
         self._execute(
             db,
             """
@@ -1150,7 +1176,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                 artifact.status,
                 artifact.raw_prose,
                 artifact.polished_prose,
-                self._jsonb(payload["audit_issues"]),
+                self._jsonb(issues),
                 self._jsonb(payload["committed_deltas"]),
             ),
         )
@@ -1219,6 +1245,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                 "raw_prose": raw_prose,
                 "polished_prose": polished_prose,
                 "audit_issues": issues,
+                "auto_repair": issues[0].get("auto_repair") if issues else None,
                 "committed_deltas": deltas,
             }
         )
@@ -1273,6 +1300,19 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                 ).fetchone()
                 assert row is not None
                 trace.assert_same_record(_Trace(*row))
+
+    def get_llm_calls(
+        self, book_id: str, chapter_no: int
+    ) -> list[tuple[str, dict[str, JsonValue]]]:
+        with self._connection() as db:
+            return self._execute(
+                db,
+                """
+                SELECT stage, evidence_json FROM {schema}.llm_traces
+                WHERE book_id = %s AND chapter_no = %s AND span_id = 'call'
+                """,
+                (book_id, chapter_no),
+            ).fetchall()
 
     def rollback_to_chapter(self, book_id: str, chapter_no: int) -> None:
         directory = self._book_directory(book_id)
