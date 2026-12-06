@@ -2,18 +2,77 @@
 
 import json
 import logging
+import re
 from collections.abc import Sequence
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from .context_assembler import ContextAssembler, SceneContext, extract_tail_prose
 from .llm_port import LLMClient, llm_trace_context, text_digest
-from .models import ChapterPlan, SceneCard, SceneDraft
+from .models import (
+    AuditIssue,
+    ChapterPlan,
+    ChapterSkeleton,
+    SceneCard,
+    SceneDraft,
+    SceneSkeleton,
+)
 from .prompts import DEFAULT_PROMPTS, render_prompt
+from .skeleton_builder import skeleton_alignment_errors
 from .storage import SceneDraftConflictError, StoryStore
 
 _PATCH_PREVIOUS_CHARS = 800
 _PATCH_NEXT_CHARS = 300
+_MIN_BOUNDARY_OVERLAP = 30
 _LOGGER = logging.getLogger(__name__)
+
+
+class SceneBoundaryReplayError(ValueError):
+    """CONSTRAINT: A scene candidate cannot introduce a verbatim replay of an adjacent scene."""
+
+
+def _new_overlap(original: str, candidate: str, neighbor_head: str) -> int:
+    before = "".join(original.split())
+    after = "".join(candidate.split())
+    opening = "".join(neighbor_head.split())
+    for match in SequenceMatcher(
+        None, opening, after, autojunk=False
+    ).get_matching_blocks():
+        if match.size >= _MIN_BOUNDARY_OVERLAP:
+            phrase = opening[match.a : match.a + match.size]
+            if after.count(phrase) > before.count(phrase):
+                return match.size
+    return 0
+
+
+def chapter_boundary_replays(drafts: list[SceneDraft]) -> list[AuditIssue]:
+    issues = []
+    for previous, current in zip(drafts, drafts[1:]):
+        overlap = _new_overlap(
+            "", current.prose[:_PATCH_NEXT_CHARS], previous.prose[:_PATCH_NEXT_CHARS]
+        )
+        if overlap:
+            _LOGGER.warning(
+                "Adjacent opening overlap between scenes %s and %s (%s characters)",
+                previous.scene_no,
+                current.scene_no,
+                overlap,
+            )
+            issues.append(
+                AuditIssue(
+                    severity="warn",
+                    category="boundary_replay",
+                    scene_no=current.scene_no,
+                    excerpt=current.prose[:80],
+                    suggestion=f"删除与第 {previous.scene_no} 场重复的过程，保留本场独有事件和既成状态。",
+                )
+            )
+    return issues
+
+
+def _blocking_excerpt(blocking: str) -> str:
+    sentences = re.findall(r"[^。！？.!?\n]+[。！？.!?]*", blocking)
+    return "".join(sentences[:2])[:220]
 
 
 def _current_draft(drafts: Sequence[SceneDraft], scene_no: int) -> SceneDraft | None:
@@ -26,6 +85,8 @@ def _render_scene(
     plan: ChapterPlan,
     original: SceneDraft | None,
     author_instruction: str,
+    locked_scene: SceneSkeleton | None = None,
+    next_blocking: str = "",
 ) -> tuple[str, str]:
     scene_input = {
         "chapter_no": context.chapter_no,
@@ -41,6 +102,16 @@ def _render_scene(
     }
     if context.blueprint_slice is not None:
         scene_input["frozen_blueprint"] = context.blueprint_slice
+    if locked_scene is not None:
+        scene_input["locked_physical_script"] = locked_scene.model_dump(mode="json")
+    boundary = ""
+    if next_blocking:
+        boundary = (
+            "\n\n## 【严禁越界：以下属于下一场内容，本场绝不可提前写出】\n"
+            "<next_scene_skeleton>\n"
+            + _blocking_excerpt(next_blocking)
+            + "\n</next_scene_skeleton>"
+        )
     ending = (
         "\n\n## 末场悬念意图（ending_hook_final_beat）\n\n"
         + plan.ending_hook_final_beat
@@ -56,7 +127,9 @@ def _render_scene(
     )
     revision = (
         f"\n\n<original_scene>\n{original.prose}\n</original_scene>"
-        f"\n\n## 本场修订要求\n\n{author_instruction}"
+        "\n\n## 本场修订要求\n\n"
+        "后场开头仅作收尾衔接参考，严禁把后场动作、对白或事件抄写进本场。\n"
+        f"{author_instruction}"
         if original is not None
         else ""
     )
@@ -66,7 +139,7 @@ def _render_scene(
         if (prompts_dir / "scene_writer_system.md").is_file()
         else "writer"
     )
-    return render_prompt(
+    system, user = render_prompt(
         prompts_dir,
         prompt_name,
         scene_input=json.dumps(scene_input, ensure_ascii=False, indent=2),
@@ -76,7 +149,9 @@ def _render_scene(
         next_scene_head=context.next_scene_head,
         ending=ending,
         revision=revision,
+        skeleton_boundary=boundary,
     )
+    return system, user if not boundary or boundary in user else user + boundary
 
 
 class SceneRelayWriter:
@@ -112,6 +187,24 @@ class SceneRelayWriter:
             raise ValueError("scenes.scene_no 必须从 1 起按接力顺序连续编号。")
         return resolved
 
+    def _resolve_skeleton(
+        self,
+        book_id: str,
+        plan: ChapterPlan,
+        *,
+        use_skeleton: bool,
+    ) -> ChapterSkeleton | None:
+        skeleton = (
+            self._store.get_latest_skeleton(book_id, plan.chapter_no)
+            if use_skeleton
+            else None
+        )
+        if skeleton is not None:
+            errors = skeleton_alignment_errors(plan, skeleton)
+            if errors:
+                raise ValueError("\n".join(errors))
+        return skeleton
+
     def draft_chapter(
         self,
         book_id: str,
@@ -119,9 +212,11 @@ class SceneRelayWriter:
         plan: ChapterPlan | None = None,
         *,
         from_scene_no: int = 1,
+        use_skeleton: bool = True,
     ) -> list[SceneDraft]:
         """Write in chapter order, with an optional resume point after a valid draft prefix."""
         plan = self._resolve_plan(book_id, chapter_no, plan)
+        skeleton = self._resolve_skeleton(book_id, plan, use_skeleton=use_skeleton)
         if not 1 <= from_scene_no <= len(plan.scenes):
             raise ValueError("from_scene_no 必须指向本章场景。")
         stored = self._store.get_scene_drafts(book_id, chapter_no)
@@ -139,7 +234,11 @@ class SceneRelayWriter:
                 raise SceneDraftConflictError(
                     f"第 {scene.scene_no - 1} 场已变化，须重新装配接力上下文。"
                 )
-            written.append(self._write_scene(book_id, plan, scene.scene_no, stored))
+            written.append(
+                self._write_scene(
+                    book_id, plan, scene.scene_no, stored, skeleton=skeleton
+                )
+            )
             if scene.scene_no < len(plan.scenes):
                 stored = self._store.get_scene_drafts(book_id, chapter_no)
         return written
@@ -157,6 +256,7 @@ class SceneRelayWriter:
         updated_scene_card: SceneCard | None = None,
         cascade: bool = False,
         preserve_following: bool = False,
+        use_skeleton: bool = True,
         expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft:
         """Save one revision, preserving neighbors for a boundary-constrained repair."""
@@ -184,13 +284,18 @@ class SceneRelayWriter:
             stored,
             original=original,
             author_instruction=author_instruction,
+            skeleton=self._resolve_skeleton(book_id, plan, use_skeleton=use_skeleton),
             include_next=not cascade,
             invalidate_following=not preserve_following,
         )
         if cascade:
             drafts = (
                 self.draft_chapter(
-                    book_id, chapter_no, plan, from_scene_no=scene_no + 1
+                    book_id,
+                    chapter_no,
+                    plan,
+                    from_scene_no=scene_no + 1,
+                    use_skeleton=use_skeleton,
                 )
                 if scene_no < len(plan.scenes)
                 else [draft if item.scene_no == scene_no else item for item in stored]
@@ -216,6 +321,7 @@ class SceneRelayWriter:
         *,
         original: SceneDraft | None = None,
         author_instruction: str = "",
+        skeleton: ChapterSkeleton | None = None,
         include_next: bool = False,
         invalidate_following: bool = True,
     ) -> SceneDraft:
@@ -254,7 +360,15 @@ class SceneRelayWriter:
             next_head,
         )
         system, user = _render_scene(
-            self._prompts_dir, context, plan, original, author_instruction
+            self._prompts_dir,
+            context,
+            plan,
+            original,
+            author_instruction,
+            skeleton.scenes[scene_no - 1] if skeleton is not None else None,
+            skeleton.scenes[scene_no].physical_blocking
+            if skeleton is not None and scene_no < len(skeleton.scenes)
+            else "",
         )
         stage = "scene_patching" if original is not None else "scene_writing"
         output_ref = f"scene_drafts/{book_id}/{chapter_no}/{scene_no}"
@@ -268,6 +382,9 @@ class SceneRelayWriter:
                 "output_ref": output_ref,
                 "plan_sha256": text_digest(plan.model_dump_json()),
                 "input_artifacts": {
+                    "skeleton_version": skeleton.version
+                    if skeleton is not None
+                    else None,
                     "previous_scene_version": previous.version
                     if previous is not None
                     else None,
@@ -295,6 +412,43 @@ class SceneRelayWriter:
                     stage, {"status": "rejected", "reason": "empty_prose"}
                 )
                 raise ValueError(f"第 {scene_no} 场返回空白正文。")
+            baseline = original or _current_draft(stored, scene_no)
+            before = baseline.prose if baseline is not None else ""
+            for neighbor in (previous, following):
+                if neighbor is None or neighbor.stale:
+                    continue
+                candidate = (
+                    response.text
+                    if neighbor is following
+                    else response.text[:_PATCH_NEXT_CHARS]
+                )
+                comparison = (
+                    before if neighbor is following else before[:_PATCH_NEXT_CHARS]
+                )
+                overlap = _new_overlap(
+                    comparison, candidate, neighbor.prose[:_PATCH_NEXT_CHARS]
+                )
+                if not overlap:
+                    continue
+                message = f"候选稿复读第 {neighbor.scene_no} 场开头，保留第 {scene_no} 场原稿。"
+                _LOGGER.warning(
+                    "%s/%s %s (%s characters)", book_id, chapter_no, message, overlap
+                )
+                trace.record_gate(
+                    stage,
+                    {
+                        "status": "rejected",
+                        "reason": "following_scene_replay"
+                        if neighbor is following
+                        else "preceding_scene_replay",
+                        "neighbor_scene_no": neighbor.scene_no,
+                        "following_scene_no": neighbor.scene_no
+                        if neighbor is following
+                        else None,
+                        "replayed_chars": overlap,
+                    },
+                )
+                raise SceneBoundaryReplayError(message)
             try:
                 draft = self._store.save_scene_draft(
                     book_id,
@@ -303,6 +457,7 @@ class SceneRelayWriter:
                     response.text,
                     invalidate_following=invalidate_following,
                     expected_drafts=stored,
+                    expected_skeleton=skeleton,
                 )
             except SceneDraftConflictError:
                 trace.record_gate(

@@ -2,8 +2,10 @@ import pytest
 
 from novel_forge.v2 import (
     BookBlueprint,
+    ChapterSkeleton,
     CharacterBlueprint,
     NarrativeArcSegment,
+    SceneSkeleton,
     StoryTruth,
     ThemeContract,
     ValueConflict,
@@ -117,6 +119,33 @@ def blueprint_factory():
                     arc_cadence="先紧后松",
                     related_arc_ids=["dock"],
                 ),
+            ],
+        )
+
+    return make
+
+
+@pytest.fixture
+def skeleton_factory():
+    def make(chapter_no=1, *, plan=None):
+        scene_count = len(plan.scenes) if plan is not None else 3
+        return ChapterSkeleton(
+            chapter_no=chapter_no,
+            scenes=[
+                SceneSkeleton(
+                    scene_no=number,
+                    location=plan.scenes[number - 1].location
+                    if plan is not None
+                    else "码头",
+                    cast_ids=plan.scenes[number - 1].cast_ids
+                    if plan is not None
+                    else ["lin"],
+                    entry_physical_state=f"铜扣停在第 {number - 1} 处木桩",
+                    physical_blocking=f"独有动作【{number}】林荷移动铜扣。裴槐接住绳环。第三句细节不进入边界摘要。",
+                    key_dialogue_beats=["把绳给我。", "水还没退。"],
+                    exit_physical_state=f"铜扣停在第 {number} 处木桩",
+                )
+                for number in range(1, scene_count + 1)
             ],
         )
 

@@ -204,6 +204,23 @@ class AuditRepair(BaseModel):
     warnings: list[AuditIssue] = Field(default_factory=list)
 
 
+class SceneSkeleton(BaseModel):
+    scene_no: int = Field(ge=1, le=4)
+    location: str
+    cast_ids: list[str]
+    entry_physical_state: str
+    physical_blocking: str
+    key_dialogue_beats: list[str] = Field(min_length=2, max_length=4)
+    exit_physical_state: str
+
+
+class ChapterSkeleton(BaseModel):
+    chapter_no: int = Field(ge=1)
+    scenes: list[SceneSkeleton]
+    version: int = Field(default=1, ge=1)
+    audit_issues: list[AuditIssue] = Field(default_factory=list)
+
+
 class LedgerPatch(BaseModel):
     character_updates: dict[str, CharacterState] = Field(default_factory=dict)
     new_characters: list[CharacterState] = Field(default_factory=list)

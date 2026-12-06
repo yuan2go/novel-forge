@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -15,13 +16,19 @@ from .models import (
     AuditRepair,
     BookBlueprint,
     ChapterPlan,
+    ChapterSkeleton,
     FrozenBlueprintManifest,
     SceneDraft,
     StateLedger,
 )
 from .pacing import PacingObserver
 from .planner import ConflictPlanner
-from .relay_writer import SceneRelayWriter
+from .relay_writer import (
+    SceneBoundaryReplayError,
+    SceneRelayWriter,
+    chapter_boundary_replays,
+)
+from .skeleton_builder import SkeletonBuilder, skeleton_alignment_errors
 from .storage import SceneDraftConflictError, StoryStore
 from .validator import PreFlightValidator
 
@@ -232,6 +239,56 @@ class ChapterPipeline:
             self.store.load_plan_from_workspace(book_id, chapter_no, expected_plan=plan)
         return plan
 
+    def skeleton(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        auto_revise: bool = True,
+        reread_plan: bool = False,
+        reuse: bool = False,
+        review: Callable[[Path], None] | None = None,
+    ) -> ChapterSkeleton:
+        previous_plan = self.store.get_latest_plan(book_id, chapter_no)
+        plan = self._checked_plan(book_id, chapter_no, reread=reread_plan)
+        existing = (
+            self.store.get_latest_skeleton(book_id, chapter_no) if reuse else None
+        )
+        reusable = (
+            existing is not None
+            and previous_plan == plan
+            and not skeleton_alignment_errors(plan, existing)
+        )
+        if reusable and review is None:
+            return existing
+        client = self._client()
+        builder = SkeletonBuilder(
+            self.store,
+            client,
+            self._assembler(book_id),
+            ContinuityAuditor(self.store, client, self._prompts_dir),
+            self._prompts_dir,
+        )
+        if not reusable:
+            builder.build_skeleton(book_id, chapter_no)
+        if review is not None:
+            path = self._book_dir(book_id) / f"ch{chapter_no:02d}_skeleton.json"
+            review(path)
+            if path.is_symlink():
+                raise ValueError("骨架镜像须为普通文件。")
+            edited = ChapterSkeleton.model_validate_json(
+                path.read_text(encoding="utf-8-sig")
+            )
+            errors = skeleton_alignment_errors(plan, edited)
+            if errors:
+                raise ValueError("\n".join(errors))
+            if edited != self.store.get_latest_skeleton(book_id, chapter_no):
+                self.store.load_skeleton_from_workspace(
+                    book_id, chapter_no, expected_skeleton=edited
+                )
+        result, _ = builder.audit_and_revise_skeleton(book_id, chapter_no, auto_revise)
+        return result
+
     @staticmethod
     def _working_text(plan: ChapterPlan, drafts: list[SceneDraft]) -> str | None:
         if [draft.scene_no for draft in drafts] != [
@@ -272,6 +329,7 @@ class ChapterPipeline:
         *,
         reread: bool = True,
         from_scene_no: int = 1,
+        use_skeleton: bool = True,
     ) -> list[SceneDraft]:
         plan = self._checked_plan(book_id, chapter_no, reread=reread)
         writer = SceneRelayWriter(
@@ -280,7 +338,11 @@ class ChapterPipeline:
         before = self.store.get_scene_drafts(book_id, chapter_no)
         try:
             return writer.draft_chapter(
-                book_id, chapter_no, plan, from_scene_no=from_scene_no
+                book_id,
+                chapter_no,
+                plan,
+                from_scene_no=from_scene_no,
+                use_skeleton=use_skeleton,
             )
         finally:
             self._sync_working(book_id, plan, before)
@@ -313,6 +375,8 @@ class ChapterPipeline:
         drafts: list[SceneDraft],
         writer: SceneRelayWriter,
         critical: list[AuditIssue],
+        *,
+        use_skeleton: bool = True,
     ) -> AuditRepair:
         repair = AuditRepair()
         grouped: dict[int, list[AuditIssue]] = defaultdict(list)
@@ -349,14 +413,19 @@ class ChapterPipeline:
                     plan=plan,
                     cascade=False,
                     preserve_following=True,
+                    use_skeleton=use_skeleton,
                     expected_drafts=drafts,
                 )
             except Exception as error:
                 repair.warnings.extend(
                     _repair_warning(
                         issue,
-                        "patch_failed",
-                        f"自动修补失败（{type(error).__name__}）。",
+                        "following_scene_replay"
+                        if isinstance(error, SceneBoundaryReplayError)
+                        else "patch_failed",
+                        str(error)
+                        if isinstance(error, SceneBoundaryReplayError)
+                        else f"自动修补失败（{type(error).__name__}）。",
                     )
                     for issue in issues
                 )
@@ -366,7 +435,12 @@ class ChapterPipeline:
         return repair
 
     def finalize(
-        self, book_id: str, chapter_no: int, *, auto_repair: bool = True
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        auto_repair: bool = True,
+        use_skeleton: bool = True,
     ) -> StateLedger:
         existing = self.store.get_ledger(book_id, chapter_no)
         artifact = self.store.get_chapter_artifact(book_id, chapter_no)
@@ -388,6 +462,11 @@ class ChapterPipeline:
             raise ValueError("请先补齐本章全部场景并重写已失效草稿。")
         client = self._client()
         auditor = ContinuityAuditor(self.store, client, self._prompts_dir)
+        skeleton = (
+            self.store.get_latest_skeleton(book_id, chapter_no)
+            if use_skeleton
+            else None
+        )
         repair = None
         if (
             artifact is not None
@@ -397,7 +476,13 @@ class ChapterPipeline:
         ):
             issues, repair = artifact.audit_issues, artifact.auto_repair
         else:
-            issues = auditor.audit(book_id, plan, prior, _audit_prose(drafts))
+            issues = auditor.audit(
+                book_id,
+                plan,
+                prior,
+                _audit_prose(drafts),
+                final_check=skeleton is not None,
+            )
             critical = [
                 issue for issue in issues if issue.severity == "critical_continuity"
             ]
@@ -406,19 +491,34 @@ class ChapterPipeline:
                     self.store, client, self._assembler(book_id), self._prompts_dir
                 )
                 repair = self._repair_critical_issues(
-                    book_id, plan, drafts, writer, critical
+                    book_id, plan, drafts, writer, critical, use_skeleton=use_skeleton
                 )
                 if repair.auto_patched_scenes:
                     raw = "\n\n".join(draft.prose for draft in drafts)
-                    residual = auditor.audit(book_id, plan, prior, _audit_prose(drafts))
+                    residual = auditor.audit(
+                        book_id,
+                        plan,
+                        prior,
+                        _audit_prose(drafts),
+                        final_check=skeleton is not None,
+                    )
                     repair.warnings.extend(
-                        _repair_warning(issue, "residual", "修补后仍有连续性问题。")
+                        _repair_warning(
+                            issue,
+                            "boundary_replay"
+                            if issue.category == "boundary_replay"
+                            else "residual",
+                            "修补后仍有连续性问题。",
+                        )
                         if issue.severity == "critical_continuity"
                         else issue
                         for issue in residual
                         if issue.severity != "info"
                     )
-                # WHY: Retain the completed repair phase if polishing or extraction needs a retry.
+            if repair is None and skeleton is not None and not critical:
+                repair = AuditRepair()
+            if repair is not None:
+                # WHY: Reuse completed editorial checks if polishing or extraction needs a retry.
                 try:
                     self.store.save_chapter_artifact(
                         book_id,
@@ -438,8 +538,20 @@ class ChapterPipeline:
                             suggestion=f"未能同步修补工作稿（{type(error).__name__}）。",
                         )
                     )
+        boundary_issues = chapter_boundary_replays(drafts)
+        editorial_issues = [*boundary_issues]
+        if repair is None or not repair.auto_patched_scenes:
+            editorial_issues.extend(issues)
+        if repair is not None:
+            editorial_issues.extend(repair.warnings)
+        if skeleton is not None:
+            editorial_issues.extend(skeleton.audit_issues)
+        warnings = [issue for issue in editorial_issues if issue.severity == "warn"]
         final = ProsePolisher(self.store, client, self._prompts_dir).polish(
-            book_id, plan, raw
+            book_id,
+            plan,
+            raw,
+            residual_warnings=warnings,
         )
         ledger = StateDeltaExtractor(
             self.store, client, self._prompts_dir
@@ -448,7 +560,7 @@ class ChapterPipeline:
             plan,
             final,
             raw_prose=raw,
-            audit_issues=issues,
+            audit_issues=[*issues, *boundary_issues],
             auto_repair=repair,
             expected_drafts=drafts,
             expected_ledger=prior,

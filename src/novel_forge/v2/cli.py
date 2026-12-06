@@ -32,7 +32,7 @@ from .pipeline import DEFAULT_CONFIG, ChapterPipeline
 from .storage import PostgresStoryStore, StoryStore
 from .validator import BlueprintValidator
 
-_MODEL_STEPS = {"plan", "draft", "patch-scene", "finalize", "run"}
+_MODEL_STEPS = {"plan", "skeleton", "draft", "patch-scene", "finalize", "run"}
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -62,10 +62,12 @@ def make_parser() -> argparse.ArgumentParser:
     freeze = blueprint.add_parser("freeze")
     freeze.add_argument("book_id")
     freeze.add_argument("--freeze-id")
-    for name in ("plan", "draft", "patch-scene", "finalize", "run"):
+    for name in ("plan", "skeleton", "draft", "patch-scene", "finalize", "run"):
         command = commands.add_parser(name)
         command.add_argument("book_id")
         command.add_argument("chapter_no", type=int)
+        if name == "skeleton":
+            command.add_argument("--no-auto-revise", action="store_true")
         if name == "draft":
             command.add_argument("--from-scene", type=int, default=1)
             command.add_argument("--auto", action="store_true")
@@ -75,6 +77,9 @@ def make_parser() -> argparse.ArgumentParser:
             command.add_argument("--cascade", action="store_true")
         if name == "run":
             command.add_argument("--auto", action="store_true")
+            skeleton_mode = command.add_mutually_exclusive_group()
+            skeleton_mode.add_argument("--no-skeleton", action="store_true")
+            skeleton_mode.add_argument("--pause-skeleton", action="store_true")
         if name in {"finalize", "run"}:
             command.add_argument(
                 "--no-auto-repair", action="store_true", help="跳过连续性自动修补"
@@ -331,6 +336,13 @@ def main(
             case "plan":
                 plan = pipeline.plan(book_id, args.chapter_no)
                 print(plan.model_dump_json(indent=2))
+            case "skeleton":
+                skeleton = pipeline.skeleton(
+                    book_id, args.chapter_no, auto_revise=not args.no_auto_revise
+                )
+                print(
+                    f"第 {skeleton.chapter_no} 章已保存第 {skeleton.version} 版骨架。"
+                )
             case "draft":
                 drafts = pipeline.draft(
                     book_id,
@@ -371,9 +383,30 @@ def main(
                             )
                         print(path)
                         input_fn(f"请检查或编辑 {path}，按回车后重读规划并开始写作。")
-                    pipeline.draft(book_id, args.chapter_no, reread=not args.auto)
+                    if not args.no_skeleton:
+
+                        def review_skeleton(path: Path) -> None:
+                            print(path)
+                            input_fn(f"请检查或编辑 {path}，按回车后继续。")
+
+                        pipeline.skeleton(
+                            book_id,
+                            args.chapter_no,
+                            reread_plan=not args.auto,
+                            reuse=True,
+                            review=review_skeleton if args.pause_skeleton else None,
+                        )
+                    pipeline.draft(
+                        book_id,
+                        args.chapter_no,
+                        reread=not args.auto and args.no_skeleton,
+                        use_skeleton=not args.no_skeleton,
+                    )
                 ledger = pipeline.finalize(
-                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                    book_id,
+                    args.chapter_no,
+                    auto_repair=not args.no_auto_repair,
+                    use_skeleton=not args.no_skeleton,
                 )
                 print(f"第 {ledger.current_chapter} 章已入账。")
             case "rollback":

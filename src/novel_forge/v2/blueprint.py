@@ -5,15 +5,22 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
+from .llm_port import (
+    LLMClient,
+    json_validation_errors,
+    llm_trace_context,
+    parse_json_strict,
+    text_digest,
+)
 from .models import (
     BookBlueprint,
     CharacterBlueprint,
@@ -55,10 +62,19 @@ class _OutlineCast(BaseModel):
     characters: list[CharacterBlueprint]
 
 
+class _TruthWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    truth_id: str
+    reveal_window_start: int
+    reveal_window_end: int
+
+
 class _Arcs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     arcs: list[NarrativeArcSegment]
+    calibrated_truth_windows: list[_TruthWindow] = Field(default_factory=list)
 
 
 class BlueprintValidationError(ValueError):
@@ -159,7 +175,11 @@ class BlueprintBuilder:
         validator: BlueprintValidator,
         prompts_dir: Path,
         workspace_dir: Path,
+        max_retries: int = 2,
     ) -> None:
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        self._max_retries = max_retries
         self._llm = llm
         self._validator = validator
         self._prompts_dir = prompts_dir
@@ -175,7 +195,12 @@ class BlueprintBuilder:
             raise ValueError(f"{path.name}\n{error}") from error
 
     def _draft(
-        self, book_id: str, stage: str, inputs: dict[str, str], schema: type[_Draft]
+        self,
+        book_id: str,
+        stage: str,
+        inputs: dict[str, str],
+        schema: type[_Draft],
+        validate: Callable[[_Draft], list[str]],
     ) -> _Draft:
         if self._llm is None:
             raise ValueError("起草蓝图需要 LLMClient。")
@@ -188,52 +213,138 @@ class BlueprintBuilder:
         sink = _DraftTraceSink(directory / "draft_runs")
         if sink.directory.resolve() != sink.directory:
             raise ValueError("蓝图起草记录目录不可链接至其他位置。")
-        with llm_trace_context(
-            sink,
-            book_id,
-            0,
-            metadata={
-                "workspace": str(self._workspace_dir.resolve()),
-                "output_schema": schema.__name__.removeprefix("_"),
-                "schema_version": BookBlueprint.model_fields["schema_version"].default,
-                "schema_sha256": text_digest(schema_json),
-                "working_draft": str(path),
-                "next_step": "assemble_blueprint",
-            },
-        ) as trace:
-            run = sink.directory / trace.trace_id
-            input_path = run / "inputs.json"
-            output_path = run / path.name
-            trace.metadata.update(
-                {
-                    "input_artifact": str(input_path),
-                    "output_artifact": str(output_path),
-                }
-            )
-            _atomic_text(
-                input_path, json.dumps(inputs, ensure_ascii=False, indent=2) + "\n"
-            )
-            response = trace.complete(
-                self._llm, system, user, temperature=0.35, json_mode=True, stage=stage
-            )
-            try:
-                draft = parse_json_strict(response.text, schema)
-            except (ValueError, RecursionError):
-                trace.record_gate(
-                    stage, {"status": "rejected", "reason": "invalid_draft_schema"}
+        errors: list[str] = []
+        for attempt in range(1, self._max_retries + 2):
+            request = user
+            if errors:
+                request += (
+                    "\n\n上次输出有以下字段错误。修正后重交完整 JSON。\n- "
+                    + "\n- ".join(errors)
                 )
-                raise
-            text = _pretty_json(draft)
-            _atomic_text(output_path, text)
-            trace.record_gate(stage, {"status": "passed", "scope": "draft_schema"})
-            _atomic_text(path, text)
-        return draft
+            with llm_trace_context(
+                sink,
+                book_id,
+                0,
+                metadata={
+                    "workspace": str(self._workspace_dir.resolve()),
+                    "output_schema": schema.__name__.removeprefix("_"),
+                    "schema_version": BookBlueprint.model_fields[
+                        "schema_version"
+                    ].default,
+                    "schema_sha256": text_digest(schema_json),
+                    "working_draft": str(path),
+                    "next_step": "assemble_blueprint",
+                    "attempt": attempt,
+                },
+            ) as trace:
+                run = sink.directory / trace.trace_id
+                input_path = run / "inputs.json"
+                output_path = run / path.name
+                trace.metadata.update(
+                    {
+                        "input_artifact": str(input_path),
+                        "output_artifact": str(output_path),
+                    }
+                )
+                _atomic_text(
+                    input_path,
+                    json.dumps(
+                        {**inputs, "validation_errors": errors},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n",
+                )
+                response = trace.complete(
+                    self._llm,
+                    system,
+                    request,
+                    temperature=0.35,
+                    json_mode=True,
+                    stage=stage,
+                )
+                try:
+                    draft = parse_json_strict(response.text, schema)
+                    errors = validate(draft)
+                except BlueprintValidationError as error:
+                    errors = error.errors
+                except (ValueError, RecursionError) as error:
+                    errors = json_validation_errors(error)
+                if errors:
+                    _atomic_text(run / "rejected_response.txt", response.text)
+                    trace.record_gate(stage, {"status": "rejected", "errors": errors})
+                    continue
+                text = _pretty_json(draft)
+                _atomic_text(output_path, text)
+                trace.record_gate(
+                    stage, {"status": "passed", "scope": "draft_schema_and_domain"}
+                )
+                _atomic_text(path, text)
+                return draft
+        raise BlueprintValidationError(ValidationResult(passed=False, errors=errors))
+
+    def _layer_errors(
+        self,
+        blueprint: BookBlueprint,
+        fields: tuple[str, ...],
+        *,
+        bounds: bool = False,
+    ) -> list[str]:
+        result = self._validator.validate(
+            blueprint, check_truth_bounds=bounds, require_earlier_arcs=True
+        )
+        return [error for error in result.errors if error.startswith(fields)]
+
+    @staticmethod
+    def _assemble(
+        book_id: str,
+        title: str,
+        theme: _ThemeWorld,
+        outline: _OutlineCast | None = None,
+        arcs: _Arcs | None = None,
+    ) -> BookBlueprint:
+        truths = {truth.truth_id: truth for truth in theme.ground_truths}
+        seen: set[str] = set()
+        errors: list[str] = []
+        if arcs is not None:
+            for index, window in enumerate(arcs.calibrated_truth_windows):
+                field = f"calibrated_truth_windows[{index}].truth_id"
+                if window.truth_id not in truths or window.truth_id in seen:
+                    errors.append(
+                        f"{field}：须唯一引用已存在的真相 {window.truth_id!r}。"
+                    )
+                else:
+                    truths[window.truth_id] = truths[window.truth_id].model_copy(
+                        update=window.model_dump(exclude={"truth_id"})
+                    )
+                seen.add(window.truth_id)
+        if errors:
+            raise BlueprintValidationError(
+                ValidationResult(passed=False, errors=errors)
+            )
+        return BookBlueprint(
+            book_id=book_id,
+            title=title,
+            theme=theme.theme,
+            world_rules=theme.world_rules,
+            ground_truths=[truths[truth.truth_id] for truth in theme.ground_truths],
+            volumes=outline.volumes if outline else [],
+            characters=outline.characters if outline else [],
+            arcs=arcs.arcs if arcs else [],
+        )
 
     def draft_theme_world(self, book_id: str, premise_text: str) -> _ThemeWorld:
         if not premise_text.strip():
             raise ValueError("创作前提为空。")
         return self._draft(
-            book_id, "blueprint_theme_world", {"premise": premise_text}, _ThemeWorld
+            book_id,
+            "blueprint_theme_world",
+            {"premise": premise_text},
+            _ThemeWorld,
+            lambda draft: self._layer_errors(
+                self._assemble(book_id, book_id, draft),
+                ("theme.", "world_rules", "ground_truths"),
+            ),
         )
 
     def draft_outline_cast(self, book_id: str) -> _OutlineCast:
@@ -243,6 +354,10 @@ class BlueprintBuilder:
             "blueprint_outline_cast",
             {"theme_world": _pretty_json(theme)},
             _OutlineCast,
+            lambda draft: self._layer_errors(
+                self._assemble(book_id, book_id, theme, draft),
+                ("volumes", "characters"),
+            ),
         )
 
     def draft_arcs(self, book_id: str) -> _Arcs:
@@ -253,6 +368,11 @@ class BlueprintBuilder:
             "blueprint_arcs",
             {"theme_world": _pretty_json(theme), "outline_cast": _pretty_json(outline)},
             _Arcs,
+            lambda draft: self._layer_errors(
+                self._assemble(book_id, book_id, theme, outline, draft),
+                ("arcs", "ground_truths"),
+                bounds=True,
+            ),
         )
 
     def draft_all(self, book_id: str, premise_text: str) -> None:
@@ -261,14 +381,16 @@ class BlueprintBuilder:
         self.draft_arcs(book_id)
 
     def assemble_blueprint(self, book_id: str, title: str) -> BookBlueprint:
-        blueprint = BookBlueprint(
-            book_id=book_id,
-            title=title,
-            **self._read(book_id, "blueprint_theme_world", _ThemeWorld).model_dump(),
-            **self._read(book_id, "blueprint_outline_cast", _OutlineCast).model_dump(),
-            **self._read(book_id, "blueprint_arcs", _Arcs).model_dump(),
+        blueprint = self._assemble(
+            book_id,
+            title,
+            self._read(book_id, "blueprint_theme_world", _ThemeWorld),
+            self._read(book_id, "blueprint_outline_cast", _OutlineCast),
+            self._read(book_id, "blueprint_arcs", _Arcs),
         )
-        _require_valid(blueprint, self._validator)
+        result = self._validator.validate(blueprint, require_earlier_arcs=True)
+        if not result.passed:
+            raise BlueprintValidationError(result)
         return blueprint
 
 

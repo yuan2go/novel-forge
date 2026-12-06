@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from novel_forge.v2.models import (
     AuditIssue,
     ChapterPlan,
+    ChapterSkeleton,
     CharacterState,
     InformationGap,
     LedgerPatch,
@@ -29,6 +30,7 @@ from novel_forge.v2.storage import _SCHEMA_DDL
 TABLES = (
     "ledger_snapshots",
     "chapter_plans",
+    "chapter_skeletons",
     "scene_drafts",
     "chapter_artifacts",
     "llm_traces",
@@ -642,6 +644,7 @@ def test_postgres_schema_and_snapshot_readback_across_store_instances(
     assert set(columns) == {
         ("ledger_snapshots", "ledger_json", "jsonb"),
         ("chapter_plans", "plan_json", "jsonb"),
+        ("chapter_skeletons", "skeleton_json", "jsonb"),
         ("chapter_artifacts", "audit_issues_json", "jsonb"),
         ("chapter_artifacts", "committed_deltas_json", "jsonb"),
         ("llm_traces", "evidence_json", "jsonb"),
@@ -671,12 +674,13 @@ def test_postgres_blueprint_readback_across_store_instances(
 
 @pytest.mark.postgres
 def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
-    postgres_url, postgres_store, book_id, monkeypatch
+    postgres_url, postgres_store, book_id, monkeypatch, skeleton_factory
 ):
     import psycopg
 
     postgres_store.save_ledger_snapshot(make_ledger(2, book_id))
     postgres_store.save_plan(book_id, make_plan(2))
+    assert postgres_store.save_skeleton(book_id, 2, skeleton_factory(2)) == 1
     postgres_store.save_scene_draft(book_id, 2, 1, "初稿")
     postgres_store.save_chapter_artifact(book_id, 2, status="drafted", raw_prose="初稿")
     postgres_store.record_llm_trace(
@@ -708,6 +712,7 @@ def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
 
     assert postgres_store.get_ledger(book_id, 2) is not None
     assert postgres_store.get_plan(book_id, 2) == make_plan(2)
+    assert postgres_store.get_latest_skeleton(book_id, 2) == skeleton_factory(2)
     assert postgres_store.get_scene_draft(book_id, 2, 1).prose == "初稿"
     assert postgres_store.get_latest_working_prose(book_id, 2) == "初稿"
     assert mirror.exists()
@@ -720,6 +725,7 @@ def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
     postgres_store.rollback_to_chapter(book_id, 1)
     assert postgres_store.get_ledger(book_id, 2) is None
     assert postgres_store.get_plan(book_id, 2) is None
+    assert postgres_store.get_latest_skeleton(book_id, 2) is None
     assert postgres_store.get_scene_draft(book_id, 2, 1) is None
     assert postgres_store.get_chapter_artifact(book_id, 2) is None
     assert not mirror.exists()
@@ -791,3 +797,46 @@ def test_custom_schema_bootstraps_existing_v2_data_via_a_connection_factory(
     finally:
         with psycopg.connect(postgres_url, connect_timeout=5) as db:
             db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
+
+
+def test_skeleton_round_trip_versions_and_rollback(
+    store, book_id, other_book_id, skeleton_factory
+):
+    first = skeleton_factory()
+    assert store.get_latest_skeleton(book_id, 1) is None
+    assert store.save_skeleton(book_id, 1, first) == 1
+    directory = store.workspace_dir / book_id
+    mirror = directory / "ch01_skeleton.json"
+    original = ChapterSkeleton.model_validate_json(mirror.read_bytes())
+    assert original == first
+    assert "<scene" in (directory / "ch01_skeleton.md").read_text(encoding="utf-8")
+    original.scenes[0].physical_blocking = "人工调整了铜扣交接"
+    mirror.write_text(original.model_dump_json(), encoding="utf-8")
+    edited = store.load_skeleton_from_workspace(book_id, 1)
+    assert edited.version == 2
+    assert edited.scenes[0].physical_blocking == "人工调整了铜扣交接"
+    assert store.get_latest_skeleton(book_id, 1) == edited
+    assert store.get_latest_skeleton(book_id, 1) != first
+    assert store.save_skeleton(book_id, 1, edited) == 3
+    assert store.save_skeleton(book_id, 2, skeleton_factory(2)) == 1
+    assert store.save_skeleton(other_book_id, 2, skeleton_factory(2)) == 1
+
+    store.rollback_to_chapter(book_id, 1)
+    assert store.get_latest_skeleton(book_id, 2) is None
+    assert store.get_latest_skeleton(other_book_id, 2) is not None
+    assert store.get_latest_skeleton(book_id, 1).version == 3
+    assert not (directory / "ch02_skeleton.json").exists()
+    assert not (directory / "ch02_skeleton.md").exists()
+
+
+@pytest.mark.postgres
+def test_postgres_skeleton_readback_across_store_instances(
+    postgres_url, postgres_store, book_id, skeleton_factory
+):
+    skeleton = skeleton_factory()
+    assert postgres_store.save_skeleton(book_id, 1, skeleton) == 1
+    reopened = PostgresStoryStore(
+        postgres_url, postgres_store.workspace_dir, role="test"
+    )
+    reopened.ensure_schema()
+    assert reopened.get_latest_skeleton(book_id, 1) == skeleton

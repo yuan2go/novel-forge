@@ -182,7 +182,7 @@ def test_cli_opt_out_keeps_audit_and_reports_stage_tokens(tmp_path, capsys, comm
             "delta_extraction": LedgerPatch().model_dump_json(),
         }
     )
-    options = ["--auto"] if command == "run" else []
+    options = ["--auto", "--no-skeleton"] if command == "run" else []
     assert (
         main([command, BOOK, "1", "--no-auto-repair", *options], store=store, llm=fake)
         == 0
@@ -377,7 +377,12 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         path.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")
         return ""
 
-    assert main(["run", BOOK, "1"], store=store, llm=fake, input_fn=confirm) == 0
+    assert (
+        main(
+            ["run", BOOK, "1", "--no-skeleton"], store=store, llm=fake, input_fn=confirm
+        )
+        == 0
+    )
     summary = capsys.readouterr().out
     assert "抢在封闸前取回箱里的账簿" in summary
     assert "取到铁链 / 桥板松动 / 浮标被扯低" in summary
@@ -411,7 +416,12 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         pytest.fail(f"--auto paused: {prompt}")
 
     assert (
-        main(["run", BOOK, "3", "--auto"], store=store, llm=fake, input_fn=no_pause)
+        main(
+            ["run", BOOK, "3", "--auto", "--no-skeleton"],
+            store=store,
+            llm=fake,
+            input_fn=no_pause,
+        )
         == 0
     )
     assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved
@@ -466,12 +476,22 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         }
     )
     assert (
-        main(["run", BOOK, "2", "--auto"], store=store, llm=replay, input_fn=no_pause)
+        main(
+            ["run", BOOK, "2", "--auto", "--no-skeleton"],
+            store=store,
+            llm=replay,
+            input_fn=no_pause,
+        )
         == 0
     )
     assert store.get_ledger(BOOK, 2).info_gaps[gap.gap_id] == gap
     assert (
-        main(["run", BOOK, "3", "--auto"], store=store, llm=replay, input_fn=no_pause)
+        main(
+            ["run", BOOK, "3", "--auto", "--no-skeleton"],
+            store=store,
+            llm=replay,
+            input_fn=no_pause,
+        )
         == 0
     )
     assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved

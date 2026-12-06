@@ -11,6 +11,7 @@ from .llm_port import (
     LLMClient,
     llm_trace_context,
     parse_json_strict,
+    text_digest,
 )
 from .models import AuditIssue, ChapterPlan, StateLedger
 from .prompts import DEFAULT_PROMPTS, render_prompt
@@ -32,19 +33,37 @@ class ProsePolisher:
         self._llm = llm
         self._prompts_dir = prompts_dir
 
-    def polish(self, book_id: str, plan: ChapterPlan, raw_prose: str) -> str:
+    def polish(
+        self,
+        book_id: str,
+        plan: ChapterPlan,
+        raw_prose: str,
+        *,
+        residual_warnings: list[AuditIssue] | None = None,
+    ) -> str:
         hits = ClicheScanner.scan(raw_prose)
         notes = "\n".join(
             f"第 {hit.line_no} 行　{hit.pattern_name}　{hit.matched_sentence}"
             for hit in hits
         )
+        warnings = ""
+        if residual_warnings:
+            warnings = "\n\n## 待清理的残余核查问题\n\n" + "\n".join(
+                f"- 第 {issue.scene_no or '未定位'} 场（{issue.category}）"
+                f"原文「{issue.excerpt}」；修订建议「{issue.suggestion}」"
+                for issue in residual_warnings
+            )
+            warnings += "\n逐条对照原文清理称谓、口误与衔接措辞，保留已发生事实。"
         system, user = render_prompt(
             self._prompts_dir,
             "polisher",
             chapter_no=plan.chapter_no,
             notes=notes,
+            residual_warnings=warnings,
             prose=raw_prose,
         )
+        if warnings and warnings not in user:
+            user += warnings
         stage = "prose_polishing"
         with llm_trace_context(self._store, book_id, plan.chapter_no) as trace:
             result = trace.complete(
@@ -68,7 +87,14 @@ class ContinuityAuditor:
         self._prompts_dir = prompts_dir
 
     def audit(
-        self, book_id: str, plan: ChapterPlan, ledger: StateLedger, prose: str
+        self,
+        book_id: str,
+        plan: ChapterPlan,
+        ledger: StateLedger,
+        prose: str,
+        *,
+        skeleton_version: int | None = None,
+        final_check: bool = False,
     ) -> list[AuditIssue]:
         stage = "continuity_audit"
         issues: list[AuditIssue] = []
@@ -91,7 +117,15 @@ class ContinuityAuditor:
                 user += "\n\n## 冻结蓝图核查依据\n\n" + json.dumps(
                     blueprint_slice, ensure_ascii=False, indent=2
                 )
-            with llm_trace_context(self._store, book_id, plan.chapter_no) as trace:
+            metadata = {"input_sha256": text_digest(prose)}
+            if skeleton_version is not None:
+                metadata["skeleton_version"] = skeleton_version
+                system += "\n当前输入是章骨架，核查跨场物理状态、动作归属、称谓、规则与披露边界。"
+            elif final_check:
+                system += "\n仅核查扩写新引入的事实冲突、跨场重演、泄密与局部口误。"
+            with llm_trace_context(
+                self._store, book_id, plan.chapter_no, metadata=metadata
+            ) as trace:
                 try:
                     result = trace.complete(
                         self._llm,

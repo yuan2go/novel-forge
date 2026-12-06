@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 from urllib.request import Request
 from uuid import uuid4
 
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 
 if TYPE_CHECKING:
     from novel_forge.modules.provider_control.contracts import ProviderInvocationRequest
@@ -111,6 +111,15 @@ def parse_json_strict(raw_text: str, model_cls: type[_Model]) -> _Model:
             raise ValueError("只允许一个 JSON 输出")
         source = source[match.start() : end]
     return model_cls.model_validate_json(source, strict=True)
+
+
+def json_validation_errors(error: ValueError | RecursionError) -> list[str]:
+    if isinstance(error, ValidationError):
+        return [
+            f"{'.'.join(map(str, detail['loc'])) or 'JSON'}：{detail['msg']}"
+            for detail in error.errors(include_url=False, include_input=False)
+        ]
+    return [f"JSON：{error}"]
 
 
 def text_digest(text: str) -> str:
@@ -276,6 +285,7 @@ _LOGGER = logging.getLogger(__name__)
 BLUEPRINT_STAGES = frozenset(
     {"blueprint_theme_world", "blueprint_outline_cast", "blueprint_arcs"}
 )
+_SKELETON_STAGES = frozenset({"chapter_skeleton", "skeleton_revision"})
 _STAGE_MODELS = {
     "story_planning": "NOVEL_FORGE_V2_PLANNER_MODEL",
     "scene_writing": "NOVEL_FORGE_V2_WRITER_MODEL",
@@ -293,18 +303,20 @@ def provider_for_stage(stage: str) -> str:
     general = os.environ.get("NOVEL_FORGE_MODEL_PROVIDER", "").strip().lower()
     return (
         (planning or general)
-        if stage == "story_planning" or stage in BLUEPRINT_STAGES
+        if stage == "story_planning" or stage in BLUEPRINT_STAGES | _SKELETON_STAGES
         else (general or planning)
     )
 
 
 def _model_override(stage: str) -> str:
     legacy = ("NOVEL_FORGE_PLANNING_MODEL", "NOVEL_FORGE_DRAFT_MODEL")
-    if stage in BLUEPRINT_STAGES:
+    if stage in _SKELETON_STAGES:
+        specific = ("NOVEL_FORGE_V2_SKELETON_MODEL", "NOVEL_FORGE_V2_PLANNER_MODEL")
+    elif stage in BLUEPRINT_STAGES:
         specific = ("NOVEL_FORGE_V2_BLUEPRINT_MODEL", "NOVEL_FORGE_V2_PLANNER_MODEL")
     else:
         specific = (_STAGE_MODELS.get(stage, ""),)
-    if stage != "story_planning" and stage not in BLUEPRINT_STAGES:
+    if stage != "story_planning" and stage not in BLUEPRINT_STAGES | _SKELETON_STAGES:
         legacy = tuple(reversed(legacy))
     keys = (*specific, "NOVEL_FORGE_V2_DEFAULT_MODEL", *legacy)
     return next(

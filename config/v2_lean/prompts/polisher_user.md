@@ -1,7 +1,7 @@
 第 $chapter_no 章
 
 ## 套话候选
-$notes
+$notes$residual_warnings
 
 ## 原文
 $prose

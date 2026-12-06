@@ -19,6 +19,15 @@ CREATE TABLE IF NOT EXISTS "novel_forge_v2".chapter_plans (
     PRIMARY KEY (book_id, chapter_no, version)
 );
 
+CREATE TABLE IF NOT EXISTS "novel_forge_v2".chapter_skeletons (
+    book_id TEXT NOT NULL,
+    chapter_no INTEGER NOT NULL CHECK (chapter_no > 0),
+    version INTEGER NOT NULL CHECK (version > 0),
+    skeleton_json JSONB NOT NULL CHECK (jsonb_typeof(skeleton_json) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, chapter_no, version)
+);
+
 CREATE TABLE IF NOT EXISTS "novel_forge_v2".scene_drafts (
     book_id TEXT NOT NULL,
     chapter_no INTEGER NOT NULL CHECK (chapter_no > 0),

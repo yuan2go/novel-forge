@@ -16,7 +16,12 @@ class ValidationResult(BaseModel):
 
 class BlueprintValidator:
     @staticmethod
-    def validate(blueprint: BookBlueprint) -> ValidationResult:
+    def validate(
+        blueprint: BookBlueprint,
+        *,
+        check_truth_bounds: bool = True,
+        require_earlier_arcs: bool = False,
+    ) -> ValidationResult:
         errors: list[str] = []
         theme = blueprint.theme
         if (
@@ -58,8 +63,11 @@ class BlueprintValidator:
 
         for index, truth in enumerate(blueprint.ground_truths):
             start, end = truth.reveal_window_start, truth.reveal_window_end
-            if start > end or not any(
-                first <= start <= end <= last for first, last in chapter_ranges
+            if not 1 <= start <= end or (
+                check_truth_bounds
+                and not any(
+                    first <= start <= end <= last for first, last in chapter_ranges
+                )
             ):
                 errors.append(
                     f"ground_truths[{index}].reveal_window_start/reveal_window_end："
@@ -90,7 +98,10 @@ class BlueprintValidator:
                     )
                 seen.add(value)
 
-        arc_ids = {arc.arc_id for arc in blueprint.arcs}
+        arc_order = {
+            arc.arc_id: (arc.chapter_start, index)
+            for index, arc in enumerate(blueprint.arcs)
+        }
         by_volume = {volume.volume_no: volume for volume in blueprint.volumes}
         graph: TopologicalSorter[str] = TopologicalSorter()
         for index, arc in enumerate(blueprint.arcs):
@@ -110,10 +121,17 @@ class BlueprintValidator:
                     errors.append(
                         f"{field}.related_arc_ids：弧 {arc.arc_id!r} 不可引用自身。"
                     )
-                elif related not in arc_ids:
+                elif related not in arc_order:
                     errors.append(f"{field}.related_arc_ids：弧 {related!r} 不存在。")
                 else:
                     graph.add(arc.arc_id, related)
+                    if require_earlier_arcs and arc_order[related] >= (
+                        arc.chapter_start,
+                        index,
+                    ):
+                        errors.append(
+                            f"{field}.related_arc_ids：{related!r} 必须早于 {arc.arc_id!r}。"
+                        )
         try:
             graph.prepare()
         except CycleError as error:

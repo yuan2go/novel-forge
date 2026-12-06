@@ -23,6 +23,7 @@ from .models import (
     BookBlueprint,
     ChapterArtifact,
     ChapterPlan,
+    ChapterSkeleton,
     ChapterStatus,
     FrozenBlueprintManifest,
     PacingObservation,
@@ -85,6 +86,24 @@ class StoryStore(Protocol):
     def load_plan_from_workspace(
         self, book_id: str, chapter_no: int, *, expected_plan: ChapterPlan | None = None
     ) -> ChapterPlan: ...
+    def save_skeleton(
+        self,
+        book_id: str,
+        chapter_no: int,
+        skeleton: ChapterSkeleton,
+        *,
+        expected_version: int | None = None,
+    ) -> int: ...
+    def get_latest_skeleton(
+        self, book_id: str, chapter_no: int
+    ) -> ChapterSkeleton | None: ...
+    def load_skeleton_from_workspace(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        expected_skeleton: ChapterSkeleton | None = None,
+    ) -> ChapterSkeleton: ...
     def save_scene_draft(
         self,
         book_id: str,
@@ -95,6 +114,7 @@ class StoryStore(Protocol):
         stale: bool = False,
         invalidate_following: bool = False,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        expected_skeleton: ChapterSkeleton | None = None,
     ) -> SceneDraft: ...
     def get_scene_draft(
         self, book_id: str, chapter_no: int, scene_no: int, version: int | None = None
@@ -148,7 +168,7 @@ class StoryStore(Protocol):
 
 
 _MIRROR_NAME = re.compile(
-    r"(?:ch([0-9]{2,})_(?:ledger\.json|plan\.json|raw\.md|polished\.md|final\.md)"
+    r"(?:ch([0-9]{2,})_(?:ledger\.json|plan\.json|skeleton\.(?:json|md)|raw\.md|polished\.md|final\.md)"
     r"|ledger_ch([0-9]{2,})\.json)"
 )
 _BOOK_LOCK_NAMESPACE = 0x4E465632
@@ -156,6 +176,7 @@ _SCHEMA_LOCK_NAMESPACE = 0x4E465633
 _ROLLBACK_TABLES = (
     "ledger_snapshots",
     "chapter_plans",
+    "chapter_skeletons",
     "scene_drafts",
     "chapter_artifacts",
     "llm_traces",
@@ -179,6 +200,15 @@ CREATE TABLE IF NOT EXISTS {schema}.chapter_plans (
     version INTEGER NOT NULL CHECK (version > 0),
     plan_json JSONB NOT NULL CHECK (jsonb_typeof(plan_json) = 'object'),
     human_approved BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, chapter_no, version)
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.chapter_skeletons (
+    book_id TEXT NOT NULL,
+    chapter_no INTEGER NOT NULL CHECK (chapter_no > 0),
+    version INTEGER NOT NULL CHECK (version > 0),
+    skeleton_json JSONB NOT NULL CHECK (jsonb_typeof(skeleton_json) = 'object'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (book_id, chapter_no, version)
 );
@@ -322,6 +352,41 @@ def _validate_chapter_commit(
         raise ValueError("Chapter commit requires committed final prose")
 
 
+def _next_skeleton(
+    chapter_no: int,
+    skeleton: ChapterSkeleton,
+    previous: ChapterSkeleton | None,
+    expected_version: int | None,
+) -> ChapterSkeleton:
+    _check_chapter_no(chapter_no)
+    if skeleton.chapter_no != chapter_no:
+        raise ValueError(f"skeleton.chapter_no must be {chapter_no}")
+    expected = list(range(1, len(skeleton.scenes) + 1))
+    if (
+        not 3 <= len(expected) <= 4
+        or [scene.scene_no for scene in skeleton.scenes] != expected
+    ):
+        raise ValueError(
+            "skeleton.scenes must contain 3 to 4 consecutively numbered scenes"
+        )
+    version = previous.version if previous is not None else 0
+    if expected_version is not None and expected_version != version:
+        raise SceneDraftConflictError("章骨架已更新，请重新读取。")
+    return ChapterSkeleton.model_validate(
+        {**skeleton.model_dump(), "version": version + 1}
+    )
+
+
+def render_skeleton(skeleton: ChapterSkeleton) -> str:
+    return "\n\n".join(
+        f'<scene scene_no="{scene.scene_no}">\n'
+        f"{scene.location}｜{'、'.join(scene.cast_ids)}\n"
+        f"入场　{scene.entry_physical_state}\n动作　{scene.physical_blocking}\n"
+        f"对白　{'｜'.join(scene.key_dialogue_beats)}\n离场　{scene.exit_physical_state}\n</scene>"
+        for scene in skeleton.scenes
+    )
+
+
 class _WorkspaceStoryStore(ABC):
     def __init__(self, workspace_dir: Path | None) -> None:
         self.workspace_dir = (
@@ -361,6 +426,76 @@ class _WorkspaceStoryStore(ABC):
             raise SceneDraftConflictError("规划文件在校验期间变化，请重新确认。")
         self.save_plan(book_id, plan, human_approved=True)
         return plan
+
+    @abstractmethod
+    def save_skeleton(
+        self,
+        book_id: str,
+        chapter_no: int,
+        skeleton: ChapterSkeleton,
+        *,
+        expected_version: int | None = None,
+    ) -> int: ...
+
+    @abstractmethod
+    def get_latest_skeleton(
+        self, book_id: str, chapter_no: int
+    ) -> ChapterSkeleton | None: ...
+
+    def load_skeleton_from_workspace(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        expected_skeleton: ChapterSkeleton | None = None,
+    ) -> ChapterSkeleton:
+        _check_chapter_no(chapter_no)
+        directory = self._book_directory(book_id)
+        if directory is None:
+            raise ValueError(
+                "workspace_dir is required to load a skeleton from the workspace"
+            )
+        path = directory / f"ch{chapter_no:02d}_skeleton.json"
+        if path.is_symlink():
+            raise ValueError(f"workspace skeleton must be a regular file: {path}")
+        skeleton = ChapterSkeleton.model_validate_json(
+            path.read_text(encoding="utf-8-sig")
+        )
+        if expected_skeleton is not None and skeleton != expected_skeleton:
+            raise SceneDraftConflictError("骨架文件在校验期间变化，请重新确认。")
+        current = self.get_latest_skeleton(book_id, chapter_no)
+        version = self.save_skeleton(
+            book_id,
+            chapter_no,
+            skeleton,
+            expected_version=skeleton.version if current is not None else 0,
+        )
+        return skeleton.model_copy(update={"version": version})
+
+    def _publish_skeleton(
+        self,
+        directory: Path | None,
+        chapter_no: int,
+        skeleton: ChapterSkeleton | None,
+    ) -> None:
+        markdown = None
+        if skeleton is not None:
+            markdown = f"# 第 {chapter_no} 章骨架 · 第 {skeleton.version} 版\n\n"
+            markdown += render_skeleton(skeleton) + "\n"
+            if skeleton.audit_issues:
+                markdown += (
+                    "\n## 核查记录\n\n"
+                    + "\n".join(
+                        f"- 第 {issue.scene_no or '未定位'} 场 · {issue.suggestion}"
+                        for issue in skeleton.audit_issues
+                    )
+                    + "\n"
+                )
+        self._publish(
+            directory,
+            chapter_no,
+            {"skeleton.json": _json_mirror(skeleton), "skeleton.md": markdown},
+        )
 
     def record_llm_trace(
         self,
@@ -482,6 +617,7 @@ class _BookHistory:
         default_factory=dict
     )
     ledgers: dict[int, StateLedger] = field(default_factory=dict)
+    skeletons: dict[int, list[ChapterSkeleton]] = field(default_factory=dict)
     plans: dict[int, list[_PlanRevision]] = field(default_factory=dict)
     drafts: dict[tuple[int, int], list[SceneDraft]] = field(default_factory=dict)
     artifacts: dict[int, ChapterArtifact] = field(default_factory=dict)
@@ -623,6 +759,37 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             revision = self._plan_revision(book_id, chapter_no, version)
             return revision.human_approved if revision else False
 
+    def save_skeleton(
+        self,
+        book_id: str,
+        chapter_no: int,
+        skeleton: ChapterSkeleton,
+        *,
+        expected_version: int | None = None,
+    ) -> int:
+        directory = self._book_directory(book_id)
+        with self._lock:
+            history = self._books.setdefault(book_id, _BookHistory())
+            artifact = history.artifacts.get(chapter_no)
+            if artifact is not None and artifact.status == "committed":
+                raise SceneDraftConflictError("已入账章节不能更新骨架")
+            versions = history.skeletons.get(chapter_no, [])
+            previous = versions[-1] if versions else None
+            saved = _next_skeleton(chapter_no, skeleton, previous, expected_version)
+            if previous is None or previous.scenes != saved.scenes:
+                self._mark_scenes_stale(history, chapter_no, 1)
+            history.skeletons.setdefault(chapter_no, []).append(saved)
+            self._publish_skeleton(directory, chapter_no, saved)
+            return saved.version
+
+    def get_latest_skeleton(
+        self, book_id: str, chapter_no: int
+    ) -> ChapterSkeleton | None:
+        with self._lock:
+            history = self._books.get(book_id)
+            versions = history.skeletons.get(chapter_no) if history else None
+            return versions[-1].model_copy(deep=True) if versions else None
+
     def save_scene_draft(
         self,
         book_id: str,
@@ -633,6 +800,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         stale: bool = False,
         invalidate_following: bool = False,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        expected_skeleton: ChapterSkeleton | None = None,
     ) -> SceneDraft:
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
@@ -647,6 +815,11 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                     expected_drafts,
                     chapter_no,
                 )
+            if (
+                expected_skeleton is not None
+                and self.get_latest_skeleton(book_id, chapter_no) != expected_skeleton
+            ):
+                raise SceneDraftConflictError("写作所用的章骨架已变化。")
             history = self._books.setdefault(book_id, _BookHistory())
             versions = history.drafts.setdefault((chapter_no, draft.scene_no), [])
             draft.version = len(versions) + 1
@@ -831,6 +1004,11 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             if history:
                 self._books[book_id] = _BookHistory(
                     blueprints=history.blueprints,
+                    skeletons={
+                        key: value
+                        for key, value in history.skeletons.items()
+                        if key <= chapter_no
+                    },
                     ledgers={
                         key: value
                         for key, value in history.ledgers.items()
@@ -858,6 +1036,9 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
     def sync_chapter_mirrors(self, book_id: str, chapter_no: int) -> None:
         directory = self._book_directory(book_id)
         with self._lock:
+            self._publish_skeleton(
+                directory, chapter_no, self.get_latest_skeleton(book_id, chapter_no)
+            )
             self._publish_chapter(
                 directory,
                 chapter_no,
@@ -1191,6 +1372,63 @@ class PostgresStoryStore(_WorkspaceStoryStore):
             revision = self._read_plan(db, book_id, chapter_no, version)
         return revision.human_approved if revision else False
 
+    def save_skeleton(
+        self,
+        book_id: str,
+        chapter_no: int,
+        skeleton: ChapterSkeleton,
+        *,
+        expected_version: int | None = None,
+    ) -> int:
+        directory = self._book_directory(book_id)
+        with self._book_connection(book_id) as db:
+            with db.transaction():
+                artifact = self._read_artifact(db, book_id, chapter_no)
+                if artifact is not None and artifact.status == "committed":
+                    raise SceneDraftConflictError("已入账章节不能更新骨架")
+                previous = self._read_skeleton(db, book_id, chapter_no)
+                saved = _next_skeleton(chapter_no, skeleton, previous, expected_version)
+                self._execute(
+                    db,
+                    """
+                    INSERT INTO {schema}.chapter_skeletons
+                        (book_id, chapter_no, version, skeleton_json)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (
+                        book_id,
+                        chapter_no,
+                        saved.version,
+                        self._jsonb(saved.model_dump(mode="json")),
+                    ),
+                )
+                if previous is None or previous.scenes != saved.scenes:
+                    self._mark_scenes_stale(db, book_id, chapter_no, 1)
+            self._publish_skeleton(directory, chapter_no, saved)
+            return saved.version
+
+    def _read_skeleton(
+        self,
+        db: "Connection",
+        book_id: str,
+        chapter_no: int,
+    ) -> ChapterSkeleton | None:
+        row = self._execute(
+            db,
+            """
+            SELECT skeleton_json FROM {schema}.chapter_skeletons
+            WHERE book_id = %s AND chapter_no = %s ORDER BY version DESC LIMIT 1
+            """,
+            (book_id, chapter_no),
+        ).fetchone()
+        return ChapterSkeleton.model_validate(row[0]) if row else None
+
+    def get_latest_skeleton(
+        self, book_id: str, chapter_no: int
+    ) -> ChapterSkeleton | None:
+        with self._connection() as db:
+            return self._read_skeleton(db, book_id, chapter_no)
+
     def save_scene_draft(
         self,
         book_id: str,
@@ -1201,6 +1439,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         stale: bool = False,
         invalidate_following: bool = False,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        expected_skeleton: ChapterSkeleton | None = None,
     ) -> SceneDraft:
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
@@ -1215,6 +1454,11 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                     expected_drafts,
                     chapter_no,
                 )
+            if (
+                expected_skeleton is not None
+                and self._read_skeleton(db, book_id, chapter_no) != expected_skeleton
+            ):
+                raise SceneDraftConflictError("写作所用的章骨架已变化。")
             row = self._execute(
                 db,
                 """
@@ -1544,4 +1788,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                 ledger = self._read_ledger(db, book_id, chapter_no)
                 revision = self._read_plan(db, book_id, chapter_no)
                 artifact = self._read_artifact(db, book_id, chapter_no)
+                skeleton = self._read_skeleton(db, book_id, chapter_no)
             self._publish_chapter(directory, chapter_no, ledger, revision, artifact)
+            self._publish_skeleton(directory, chapter_no, skeleton)
