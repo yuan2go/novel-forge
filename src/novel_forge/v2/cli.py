@@ -84,6 +84,11 @@ def make_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--no-auto-repair", action="store_true", help="跳过连续性自动修补"
             )
+            command.add_argument(
+                "--enable-prose-repair",
+                action="store_true",
+                help="允许对连续性冲突重写整场",
+            )
     command = commands.add_parser("rollback")
     command.add_argument("book_id")
     chapter = command.add_mutually_exclusive_group(required=True)
@@ -251,7 +256,9 @@ def _blueprint_draft(
             else:
                 builder.draft_theme_world(book_id, premise)
         case "outline":
-            builder.draft_outline_cast(book_id)
+            builder.draft_outline_cast(
+                book_id, args.premise.read_text(encoding="utf-8-sig")
+            )
         case "arcs":
             builder.draft_arcs(book_id)
     if args.title is not None:
@@ -297,6 +304,12 @@ def main(
             llm = _StageProviderClient(store)
         pipeline = ChapterPipeline(store, llm, config_dir=args.config_dir)
         book_id = args.book_id
+        enable_prose_repair = None
+        if args.command in {"finalize", "run"}:
+            if args.no_auto_repair:
+                enable_prose_repair = False
+            elif args.enable_prose_repair:
+                enable_prose_repair = True
         match args.command:
             case "init":
                 if args.from_blueprint is None:
@@ -362,7 +375,7 @@ def main(
                 print(f"第 {draft.scene_no} 场已保存第 {draft.version} 版。")
             case "finalize":
                 ledger = pipeline.finalize(
-                    book_id, args.chapter_no, auto_repair=not args.no_auto_repair
+                    book_id, args.chapter_no, enable_prose_repair=enable_prose_repair
                 )
                 print(f"第 {ledger.current_chapter} 章已入账。")
             case "run":
@@ -405,7 +418,7 @@ def main(
                 ledger = pipeline.finalize(
                     book_id,
                     args.chapter_no,
-                    auto_repair=not args.no_auto_repair,
+                    enable_prose_repair=enable_prose_repair,
                     use_skeleton=not args.no_skeleton,
                 )
                 print(f"第 {ledger.current_chapter} 章已入账。")

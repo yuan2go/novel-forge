@@ -261,15 +261,7 @@ class SkeletonBuilder:
                         suggestion="一次骨架修订未能取得可用结果，保留原骨架。",
                     )
                 )
-            else:
-                issues = self._auditor.audit(
-                    book_id,
-                    plan,
-                    ledger,
-                    render_skeleton(revised),
-                    skeleton_version=original.version + 1,
-                )
-
+            # INVARIANT: These findings describe the input to revision, not verified residuals.
             issues = [
                 finding.model_copy(update={"severity": "warn"})
                 if finding.severity == "critical_continuity"

@@ -70,7 +70,8 @@ def test_blueprint_retries_each_layer_and_calibrates_truth_windows(
         }
     )
     builder = BlueprintBuilder(fake, BlueprintValidator(), PROMPTS, tmp_path)
-    builder.draft_all(blueprint.book_id, "港工必须在涨水前公开账目。")
+    premise = "港工必须在涨水前公开账目。全书两卷、六章、三个核心人物。"
+    builder.draft_all(blueprint.book_id, premise)
     result = builder.assemble_blueprint(blueprint.book_id, blueprint.title)
     for stage, expected in (
         ("blueprint_theme_world", "ground_truths"),
@@ -80,6 +81,8 @@ def test_blueprint_retries_each_layer_and_calibrates_truth_windows(
         calls = [call for call in fake.calls if call[-1] == stage]
         assert len(calls) == 2
         assert expected in calls[1][1]
+        if stage == "blueprint_outline_cast":
+            assert all(premise in call[1] for call in calls)
     assert result.arcs == blueprint.arcs
     assert result.ground_truths[0].truth == blueprint.ground_truths[0].truth
     assert result.ground_truths[0].reveal_window_start == 2
@@ -155,11 +158,10 @@ def test_skeleton_retries_then_revises_all_scenes_in_one_call(
         issue(2, "裴槐瞬移", "critical_continuity"),
         issue(4, "你妈说过"),
     ]
-    remaining = issue(4, "轻微衔接")
     fake = FakeLLMClient(
         responses_by_stage={
             "chapter_skeleton": [invalid.model_dump_json(), initial.model_dump_json()],
-            "continuity_audit": [report(*findings), report(remaining)],
+            "continuity_audit": report(*findings),
             "skeleton_revision": revised.model_dump_json(),
         }
     )
@@ -171,9 +173,14 @@ def test_skeleton_retries_then_revises_all_scenes_in_one_call(
     result, warnings = builder.audit_and_revise_skeleton(book, 1)
     assert result.version == 2
     assert result.scenes == revised.scenes
-    assert result.audit_issues == warnings == [remaining]
+    assert (
+        result.audit_issues
+        == warnings
+        == [finding.model_copy(update={"severity": "warn"}) for finding in findings]
+    )
     revisions = [call for call in fake.calls if call[-1] == "skeleton_revision"]
     assert len(revisions) == 1 and revisions[0][2:4] == (0.25, True)
+    assert sum(call[-1] == "continuity_audit" for call in fake.calls) == 1
     assert all(finding.excerpt in revisions[0][1] for finding in findings)
     assert store.get_latest_skeleton(book, 1) == result
 
@@ -246,17 +253,22 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
     anchor = tmp_path / "style.md"
     anchor.write_text("他把钳子放回木板。\n", encoding="utf-8")
     plans = [plan_for(chapter) for chapter in (1, 2)]
+    skeletons = [skeleton_factory(plan.chapter_no, plan=plan) for plan in plans]
+    revised = skeletons[1].model_copy(deep=True)
+    revised.scenes[0].physical_blocking = "核清铜扣交接"
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": [plan.model_dump_json() for plan in plans],
-            "chapter_skeleton": [
-                skeleton_factory(plan.chapter_no, plan=plan).model_dump_json()
-                for plan in plans
-            ],
+            "chapter_skeleton": [skeleton.model_dump_json() for skeleton in skeletons],
+            "skeleton_revision": revised.model_dump_json(),
             "continuity_audit": [
                 report(),
-                report(issue(2, "你妈/我妈")),
-                report(),
+                report(
+                    issue(2, "你妈/我妈"),
+                    issue(3, "先解锁再取出密封账簿", "critical_continuity"),
+                    issue(1, "信息级记录", "info"),
+                ),
+                report(issue(1, "旧骨架的铜扣交接不清")),
                 report(),
             ],
             "scene_writing": [
@@ -305,6 +317,7 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
         == 0
     )
     assert len(calls) == 1
+    first_chapter_calls = len(fake.calls)
     assert main(["run", book, "2", "--auto"], store=store, llm=fake) == 0
     assert (
         store.get_latest_skeleton(book, 1).scenes[0].physical_blocking
@@ -316,8 +329,31 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
         assert store.get_chapter_artifact(book, chapter).status == "committed"
     polish_prompts = [call[1] for call in fake.calls if call[-1] == "prose_polishing"]
     assert "你妈/我妈" in polish_prompts[0] and "你妈/我妈" not in polish_prompts[1]
+    assert "先解锁再取出密封账簿" in polish_prompts[0]
+    assert "信息级记录" not in polish_prompts[0]
+    assert "旧骨架的铜扣交接不清" not in polish_prompts[1]
     assert sum(call[-1] == "continuity_audit" for call in fake.calls) == 4
-    assert not any(call[-1] == "scene_patching" for call in fake.calls)
+    expected_tail = [
+        "scene_writing",
+        "scene_writing",
+        "scene_writing",
+        "continuity_audit",
+        "prose_polishing",
+        "delta_extraction",
+    ]
+    assert [call[-1] for call in fake.calls[:first_chapter_calls]] == [
+        "story_planning",
+        "chapter_skeleton",
+        "continuity_audit",
+        *expected_tail,
+    ]
+    assert [call[-1] for call in fake.calls[first_chapter_calls:]] == [
+        "story_planning",
+        "chapter_skeleton",
+        "continuity_audit",
+        "skeleton_revision",
+        *expected_tail,
+    ]
     assert (
         make_parser()
         .parse_args(["skeleton", book, "2", "--no-auto-revise"])
@@ -327,3 +363,42 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
         make_parser().parse_args(["run", book, "2", "--pause-skeleton"]).pause_skeleton
     )
     assert make_parser().parse_args(["run", book, "2", "--no-skeleton"]).no_skeleton
+
+
+@pytest.mark.parametrize(
+    ("flags", "patch_expected"),
+    [
+        (["--enable-prose-repair"], True),
+        (["--enable-prose-repair", "--no-auto-repair"], False),
+    ],
+)
+def test_skeleton_prose_repair_flag_preserves_single_final_audit(
+    tmp_path,
+    skeleton_factory,
+    flags,
+    patch_expected,
+):
+    plan = plan_for(1)
+    store, book = setup_store(tmp_path, plan)
+    store.save_skeleton(book, 1, skeleton_factory(plan=plan))
+    for number, prose in enumerate(("第一场。", "第二场。", "第三场。"), 1):
+        store.save_scene_draft(book, 1, number, prose)
+    finding = issue(2, "铜扣无故移动", "critical_continuity")
+    fake = FakeLLMClient(
+        responses_by_stage={
+            "continuity_audit": report(finding),
+            "scene_patching": "第二场先放下铜扣再离开。",
+            "prose_polishing": "精修正文。",
+            "delta_extraction": "{}",
+        }
+    )
+    assert main(["finalize", book, "1", *flags], store=store, llm=fake) == 0
+    stages = [call[-1] for call in fake.calls]
+    optional_patch = ["scene_patching"] if patch_expected else []
+    assert stages == [
+        "continuity_audit",
+        *optional_patch,
+        "prose_polishing",
+        "delta_extraction",
+    ]
+    assert finding.excerpt in fake.calls[-2][1]

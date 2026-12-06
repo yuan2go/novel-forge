@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -19,6 +20,25 @@ from .storage import StoryStore
 from .validator import ClicheScanner
 
 _LOGGER = logging.getLogger(__name__)
+_LEADING_CHAPTER_HEADINGS = re.compile(
+    r"\A\ufeff?(?:[ \t]*\r?\n)*"
+    r"(?:[ \t]{0,3}#{1,3}[ \t]*第[ \t]*"
+    r"[0-9０-９〇零一二三四五六七八九十百千万两]+[ \t]*章[^\r\n]*"
+    r"(?:\r?\n|\Z)(?:[ \t]*\r?\n)*)+"
+)
+
+
+def strip_leading_chapter_headings(prose: str) -> str:
+    return _LEADING_CHAPTER_HEADINGS.sub("", prose, count=1)
+
+
+def _compact_audit_notes(issues: list[AuditIssue]) -> str:
+    notes = (
+        f"- {issue.scene_no or '未定位'} 场 [{issue.severity}/{issue.category}] "
+        f"「{' '.join(issue.excerpt.split())}」 → {' '.join(issue.suggestion.split())}"
+        for issue in issues
+    )
+    return "\n".join(dict.fromkeys(notes))
 
 
 class _AuditReport(BaseModel):
@@ -48,12 +68,10 @@ class ProsePolisher:
         )
         warnings = ""
         if residual_warnings:
-            warnings = "\n\n## 待清理的残余核查问题\n\n" + "\n".join(
-                f"- 第 {issue.scene_no or '未定位'} 场（{issue.category}）"
-                f"原文「{issue.excerpt}」；修订建议「{issue.suggestion}」"
-                for issue in residual_warnings
+            warnings = "\n\n## 待处理的核查问题\n" + _compact_audit_notes(
+                residual_warnings
             )
-            warnings += "\n逐条对照原文清理称谓、口误与衔接措辞，保留已发生事实。"
+            warnings += "\n核对原文并局部修正仍存在的问题，保留其余事实和情节。"
         system, user = render_prompt(
             self._prompts_dir,
             "polisher",
@@ -69,13 +87,14 @@ class ProsePolisher:
             result = trace.complete(
                 self._llm, system, user, temperature=0.35, stage=stage
             )
-            if not result.text.strip():
+            prose = strip_leading_chapter_headings(result.text)
+            if not prose.strip():
                 trace.record_gate(
                     stage, {"status": "rejected", "reason": "empty_prose"}
                 )
                 raise ValueError("精修返回空白正文。")
             trace.record_gate(stage, {"status": "passed", "cliche_hits": len(hits)})
-            return result.text
+            return prose
 
 
 class ContinuityAuditor:
@@ -122,7 +141,7 @@ class ContinuityAuditor:
                 metadata["skeleton_version"] = skeleton_version
                 system += "\n当前输入是章骨架，核查跨场物理状态、动作归属、称谓、规则与披露边界。"
             elif final_check:
-                system += "\n仅核查扩写新引入的事实冲突、跨场重演、泄密与局部口误。"
+                system += "\n终检只看扩写造成的硬冲突，包括重演、泄密和错称对话对象。"
             with llm_trace_context(
                 self._store, book_id, plan.chapter_no, metadata=metadata
             ) as trace:

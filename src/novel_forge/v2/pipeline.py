@@ -9,7 +9,11 @@ from tempfile import NamedTemporaryFile
 from .blueprint import blueprint_to_initial_ledger, verify_blueprint_freeze
 from .context_assembler import ContextAssembler, frozen_blueprint_for_ledger
 from .delta_extractor import StateDeltaExtractor
-from .dual_editor import ContinuityAuditor, ProsePolisher
+from .dual_editor import (
+    ContinuityAuditor,
+    ProsePolisher,
+    strip_leading_chapter_headings,
+)
 from .llm_port import LLMClient, text_digest
 from .models import (
     AuditIssue,
@@ -439,8 +443,9 @@ class ChapterPipeline:
         book_id: str,
         chapter_no: int,
         *,
-        auto_repair: bool = True,
+        auto_repair: bool | None = None,
         use_skeleton: bool = True,
+        enable_prose_repair: bool | None = None,
     ) -> StateLedger:
         existing = self.store.get_ledger(book_id, chapter_no)
         artifact = self.store.get_chapter_artifact(book_id, chapter_no)
@@ -467,13 +472,18 @@ class ChapterPipeline:
             if use_skeleton
             else None
         )
+        if enable_prose_repair is None:
+            enable_prose_repair = (
+                auto_repair if auto_repair is not None else skeleton is None
+            )
         repair = None
-        if (
+        reused_audit = (
             artifact is not None
             and artifact.status == "drafted"
             and artifact.raw_prose == raw
             and artifact.auto_repair is not None
-        ):
+        )
+        if reused_audit:
             issues, repair = artifact.audit_issues, artifact.auto_repair
         else:
             issues = auditor.audit(
@@ -483,25 +493,24 @@ class ChapterPipeline:
                 _audit_prose(drafts),
                 final_check=skeleton is not None,
             )
-            critical = [
-                issue for issue in issues if issue.severity == "critical_continuity"
-            ]
-            if auto_repair and critical:
-                writer = SceneRelayWriter(
-                    self.store, client, self._assembler(book_id), self._prompts_dir
-                )
-                repair = self._repair_critical_issues(
-                    book_id, plan, drafts, writer, critical, use_skeleton=use_skeleton
-                )
-                if repair.auto_patched_scenes:
-                    raw = "\n\n".join(draft.prose for draft in drafts)
-                    residual = auditor.audit(
-                        book_id,
-                        plan,
-                        prior,
-                        _audit_prose(drafts),
-                        final_check=skeleton is not None,
-                    )
+        critical = [
+            issue for issue in issues if issue.severity == "critical_continuity"
+        ]
+        repair_attempted = repair is not None and bool(
+            repair.auto_patched_scenes or repair.warnings
+        )
+        repairing = enable_prose_repair and bool(critical) and not repair_attempted
+        if repairing:
+            writer = SceneRelayWriter(
+                self.store, client, self._assembler(book_id), self._prompts_dir
+            )
+            repair = self._repair_critical_issues(
+                book_id, plan, drafts, writer, critical, use_skeleton=use_skeleton
+            )
+            if repair.auto_patched_scenes:
+                raw = "\n\n".join(draft.prose for draft in drafts)
+                if skeleton is None:
+                    residual = auditor.audit(book_id, plan, prior, _audit_prose(drafts))
                     repair.warnings.extend(
                         _repair_warning(
                             issue,
@@ -515,38 +524,36 @@ class ChapterPipeline:
                         for issue in residual
                         if issue.severity != "info"
                     )
-            if repair is None and skeleton is not None and not critical:
-                repair = AuditRepair()
-            if repair is not None:
-                # WHY: Reuse completed editorial checks if polishing or extraction needs a retry.
-                try:
-                    self.store.save_chapter_artifact(
-                        book_id,
-                        chapter_no,
-                        status="drafted",
-                        raw_prose=raw,
-                        audit_issues=issues,
-                        auto_repair=repair,
-                        expected_drafts=drafts,
+        if repair is None and skeleton is not None:
+            repair = AuditRepair()
+        if repair is not None and (not reused_audit or repairing):
+            # WHY: Reuse completed editorial checks if polishing or extraction needs a retry.
+            try:
+                self.store.save_chapter_artifact(
+                    book_id,
+                    chapter_no,
+                    status="drafted",
+                    raw_prose=raw,
+                    audit_issues=issues,
+                    auto_repair=repair,
+                    expected_drafts=drafts,
+                )
+            except (OSError, SceneDraftConflictError) as error:
+                repair.warnings.append(
+                    AuditIssue(
+                        severity="warn",
+                        category="repair_checkpoint",
+                        excerpt="",
+                        suggestion=f"未能同步修补工作稿（{type(error).__name__}）。",
                     )
-                except (OSError, SceneDraftConflictError) as error:
-                    repair.warnings.append(
-                        AuditIssue(
-                            severity="warn",
-                            category="repair_checkpoint",
-                            excerpt="",
-                            suggestion=f"未能同步修补工作稿（{type(error).__name__}）。",
-                        )
-                    )
+                )
         boundary_issues = chapter_boundary_replays(drafts)
         editorial_issues = [*boundary_issues]
-        if repair is None or not repair.auto_patched_scenes:
+        if skeleton is not None or repair is None or not repair.auto_patched_scenes:
             editorial_issues.extend(issues)
         if repair is not None:
             editorial_issues.extend(repair.warnings)
-        if skeleton is not None:
-            editorial_issues.extend(skeleton.audit_issues)
-        warnings = [issue for issue in editorial_issues if issue.severity == "warn"]
+        warnings = [issue for issue in editorial_issues if issue.severity != "info"]
         final = ProsePolisher(self.store, client, self._prompts_dir).polish(
             book_id,
             plan,
@@ -619,7 +626,7 @@ class ChapterPipeline:
             prose = artifact.polished_prose
             filename = f"chapter-{chapter_no}-candidate.txt"
             manuscript.append(
-                f"## 第 {chapter_no} 章　{plan.title_candidate}\n\n{prose}"
+                f"## 第 {chapter_no} 章　{plan.title_candidate}\n\n{strip_leading_chapter_headings(prose)}"
             )
             candidate_files[filename] = prose
             if chapter_no in accepted:

@@ -347,12 +347,12 @@ class BlueprintBuilder:
             ),
         )
 
-    def draft_outline_cast(self, book_id: str) -> _OutlineCast:
+    def draft_outline_cast(self, book_id: str, premise_text: str = "") -> _OutlineCast:
         theme = self._read(book_id, "blueprint_theme_world", _ThemeWorld)
         return self._draft(
             book_id,
             "blueprint_outline_cast",
-            {"theme_world": _pretty_json(theme)},
+            {"theme_world": _pretty_json(theme), "premise": premise_text},
             _OutlineCast,
             lambda draft: self._layer_errors(
                 self._assemble(book_id, book_id, theme, draft),
@@ -377,7 +377,7 @@ class BlueprintBuilder:
 
     def draft_all(self, book_id: str, premise_text: str) -> None:
         self.draft_theme_world(book_id, premise_text)
-        self.draft_outline_cast(book_id)
+        self.draft_outline_cast(book_id, premise_text)
         self.draft_arcs(book_id)
 
     def assemble_blueprint(self, book_id: str, title: str) -> BookBlueprint:

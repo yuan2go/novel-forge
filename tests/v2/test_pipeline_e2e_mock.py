@@ -91,6 +91,35 @@ def audit_report(*issues):
     return json.dumps({"issues": [issue.model_dump() for issue in issues]})
 
 
+@pytest.mark.parametrize("persisted_heading", [False, True])
+def test_duplicate_leading_chapter_headings_are_removed(tmp_path, persisted_heading):
+    store = prepare_finalize(tmp_path, ("场一。", "场二。", "场三。"))
+    body = "木箱浮出水面。\n\n### 第 ２ 章是账簿上的题记\n船工翻到下一页。"
+    headed = "\ufeff\r\n## 第 1 章 旧标题\r\n\r\n### 第一章 副本\r\n\r\n" + body
+    pipeline = ChapterPipeline(store)
+    if persisted_heading:
+        store.save_ledger_snapshot(
+            store.get_ledger(BOOK).model_copy(update={"current_chapter": 1})
+        )
+        store.save_chapter_artifact(BOOK, 1, status="committed", polished_prose=headed)
+    else:
+        fake = FakeLLMClient([audit_report(), headed, "{}"])
+        pipeline = ChapterPipeline(store, fake)
+        pipeline.finalize(BOOK, 1)
+        assert "旧标题" not in fake.calls[-1][1]
+
+    out = tmp_path / "export"
+    manuscript = pipeline.export_book(BOOK, out).read_text(encoding="utf-8")
+    assert manuscript.count("## 第 1 章") == 1
+    assert "旧标题" not in manuscript and "副本" not in manuscript
+    assert body in manuscript
+    expected_candidate = headed if persisted_heading else body
+    assert (out / "chapter-1-candidate.txt").read_bytes().decode(
+        "utf-8"
+    ) == expected_candidate
+    assert store.get_chapter_artifact(BOOK, 1).polished_prose == expected_candidate
+
+
 def test_finalize_patches_two_ranked_scenes_and_feeds_reassembled_raw_to_polish(
     tmp_path,
 ):
