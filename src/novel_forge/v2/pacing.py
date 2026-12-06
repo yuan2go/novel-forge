@@ -1,0 +1,94 @@
+"""CONSTRAINT: Pacing observations are deterministic advice over committed chapters."""
+
+from collections import Counter
+
+from .models import (
+    BookBlueprint,
+    ChapterPlan,
+    NarrativeArcSegment,
+    PacingObservation,
+    StateLedger,
+)
+
+
+def arcs_for_chapter(
+    blueprint: BookBlueprint, chapter_no: int
+) -> list[NarrativeArcSegment]:
+    return [
+        arc
+        for arc in blueprint.arcs
+        if arc.chapter_start <= chapter_no <= arc.chapter_end
+    ]
+
+
+def arc_emotions(blueprint: BookBlueprint, chapter_no: int) -> dict[str, str]:
+    return {
+        arc.arc_id: arc.emotion_curve[
+            (chapter_no - arc.chapter_start)
+            * (len(arc.emotion_curve) - 1)
+            // max(1, arc.chapter_end - arc.chapter_start)
+        ]
+        for arc in arcs_for_chapter(blueprint, chapter_no)
+        if arc.emotion_curve
+    }
+
+
+class PacingObserver:
+    def __init__(self, blueprint: BookBlueprint | None = None) -> None:
+        self._blueprint = blueprint
+
+    def observe_chapter(
+        self, chapter_no: int, plan: ChapterPlan, ledger_after: StateLedger
+    ) -> PacingObservation:
+        if chapter_no != plan.chapter_no or chapter_no != ledger_after.current_chapter:
+            raise ValueError("节奏观测须对应刚入账的同一章。")
+        cast = sorted({char_id for scene in plan.scenes for char_id in scene.cast_ids})
+        history = {item.chapter_no: item for item in ledger_after.pacing_history}
+        previous = history.get(chapter_no - 1)
+        streak = 0
+        if len(cast) == 2:
+            streak = 1 + (previous.two_person_loop_streak if previous else 0)
+
+        guidance: list[str] = []
+        if streak >= 2:
+            guidance.append(
+                f"已连续 {streak} 章仅双人博弈，下章须引入第三角色、外部事件或新空间压力。"
+            )
+
+        recent = [
+            history[number]
+            for number in (chapter_no - 2, chapter_no - 1)
+            if number in history
+        ]
+        tags = list(dict.fromkeys(plan.conflict_tags))
+        counts = Counter(tags)
+        for observation in recent:
+            counts.update(set(observation.conflict_tags))
+        repeated = sorted(tag for tag, count in counts.items() if count >= 2)
+        if repeated:
+            guidance.append(
+                f"近 3 章重复出现冲突标签 {'、'.join(repeated)}，下章建议更换冲突来源或解决方式。"
+            )
+
+        scene_counts = [
+            *(observation.scene_count for observation in recent),
+            len(plan.scenes),
+        ]
+        if len(scene_counts) == 3 and len(set(scene_counts)) == 1:
+            guidance.append(
+                f"最近 3 章均为 {scene_counts[0]} 场，下章建议调整场景密度或长短比例。"
+            )
+
+        if self._blueprint is not None:
+            for arc_id, emotion in arc_emotions(
+                self._blueprint, chapter_no + 1
+            ).items():
+                guidance.append(f"下章弧段 {arc_id} 的建议情绪位点为「{emotion}」。")
+        return PacingObservation(
+            chapter_no=chapter_no,
+            scene_count=len(plan.scenes),
+            cast_ids=cast,
+            two_person_loop_streak=streak,
+            conflict_tags=tags,
+            pacing_guidance=guidance,
+        )

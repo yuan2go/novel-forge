@@ -47,6 +47,21 @@ class LLMClient(Protocol):
     ) -> LLMResponse: ...
 
 
+class _TraceSink(Protocol):
+    def record_llm_trace(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        trace_id: str,
+        span_id: str,
+        stage: str,
+        provider: str,
+        model: str,
+        evidence: dict[str, JsonValue],
+    ) -> None: ...
+
+
 _Model = TypeVar("_Model", bound=BaseModel)
 _FENCED_JSON = re.compile(
     r"^[ \t]*\x60{3}(?:json)?[ \t]*\r?\n(.*?)^[ \t]*\x60{3}[ \t]*\r?$",
@@ -104,7 +119,7 @@ def text_digest(text: str) -> str:
 
 @dataclass(slots=True)
 class _CallTrace:
-    store: StoryStore
+    store: _TraceSink
     book_id: str
     chapter_no: int
     trace_id: str
@@ -220,7 +235,7 @@ _active_trace: ContextVar[_CallTrace | None] = ContextVar("v2_llm_trace", defaul
 
 @contextmanager
 def llm_trace_context(
-    store: StoryStore,
+    store: _TraceSink,
     book_id: str,
     chapter_no: int,
     *,
@@ -258,6 +273,9 @@ def _token_count(usage: Mapping[str, object], key: str) -> int | None:
 
 
 _LOGGER = logging.getLogger(__name__)
+BLUEPRINT_STAGES = frozenset(
+    {"blueprint_theme_world", "blueprint_outline_cast", "blueprint_arcs"}
+)
 _STAGE_MODELS = {
     "story_planning": "NOVEL_FORGE_V2_PLANNER_MODEL",
     "scene_writing": "NOVEL_FORGE_V2_WRITER_MODEL",
@@ -273,14 +291,22 @@ _STAGE_MODELS = {
 def provider_for_stage(stage: str) -> str:
     planning = os.environ.get("NOVEL_FORGE_PLANNING_PROVIDER", "").strip().lower()
     general = os.environ.get("NOVEL_FORGE_MODEL_PROVIDER", "").strip().lower()
-    return (planning or general) if stage == "story_planning" else (general or planning)
+    return (
+        (planning or general)
+        if stage == "story_planning" or stage in BLUEPRINT_STAGES
+        else (general or planning)
+    )
 
 
 def _model_override(stage: str) -> str:
     legacy = ("NOVEL_FORGE_PLANNING_MODEL", "NOVEL_FORGE_DRAFT_MODEL")
-    if stage != "story_planning":
+    if stage in BLUEPRINT_STAGES:
+        specific = ("NOVEL_FORGE_V2_BLUEPRINT_MODEL", "NOVEL_FORGE_V2_PLANNER_MODEL")
+    else:
+        specific = (_STAGE_MODELS.get(stage, ""),)
+    if stage != "story_planning" and stage not in BLUEPRINT_STAGES:
         legacy = tuple(reversed(legacy))
-    keys = (_STAGE_MODELS.get(stage, ""), "NOVEL_FORGE_V2_DEFAULT_MODEL", *legacy)
+    keys = (*specific, "NOVEL_FORGE_V2_DEFAULT_MODEL", *legacy)
     return next(
         (value for key in keys if (value := os.environ.get(key, "").strip())), ""
     )

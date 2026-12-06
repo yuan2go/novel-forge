@@ -38,7 +38,7 @@ def plan_for(chapter):
                 scene_no=n,
                 location="渡口",
                 cast_ids=[],
-                goal="取到铁链",
+                goal=("取到铁链", "查验锁扣", "固定回程船")[n - 1],
                 obstacle="桥板松动",
                 turn="浮标被扯低",
                 concrete_details=["赤铜锁"],

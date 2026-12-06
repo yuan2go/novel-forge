@@ -55,6 +55,12 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
         "open_hooks": _model_list(context.open_hooks),
         "recent_conflict_tags": context.ledger.recent_conflict_tags,
     }
+    if context.blueprint_slice is not None:
+        ledger["frozen_blueprint"] = context.blueprint_slice
+        template += (
+            "\n\n冻结蓝图划定本章可披露的真相。early_leak_forbidden 内的底牌不得写入"
+            "任何下游规划字段，包括对白、场景卡、状态变化或悬念。节奏观测仅供排章参考。"
+        )
     return Template(template).substitute(
         chapter_no=context.chapter_no,
         volume_arc_goal=context.volume_arc_goal,

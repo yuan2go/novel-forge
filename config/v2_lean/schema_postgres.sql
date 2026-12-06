@@ -55,6 +55,16 @@ CREATE TABLE IF NOT EXISTS "novel_forge_v2".llm_traces (
     PRIMARY KEY (trace_id, span_id)
 );
 
+CREATE TABLE IF NOT EXISTS "novel_forge_v2".book_blueprints (
+    book_id TEXT NOT NULL,
+    freeze_id TEXT NOT NULL,
+    blueprint_sha256 TEXT NOT NULL,
+    blueprint_json JSONB NOT NULL CHECK (jsonb_typeof(blueprint_json) = 'object'),
+    manifest_json JSONB NOT NULL CHECK (jsonb_typeof(manifest_json) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, freeze_id)
+);
+
 ALTER TABLE "novel_forge_v2".ledger_snapshots
     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE "novel_forge_v2".chapter_plans

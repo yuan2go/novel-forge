@@ -16,7 +16,7 @@ def make_scene(number, **fields):
         scene_no=number,
         location="渡口",
         cast_ids=["船夫"],
-        goal="找出哪趟船运走了账簿",
+        goal=f"追查第 {number} 份账簿的去向",
         obstacle="验票员拒绝交出台账",
         turn="船夫拿出同一编号的两张票根",
         concrete_details=["泡皱的票根", "掉漆的木牌"],

@@ -14,10 +14,16 @@ from novel_forge.v2.models import (
     InformationGap,
     LedgerPatch,
     OpenHook,
+    PacingObservation,
     StateDelta,
     StateLedger,
 )
-from novel_forge.v2 import InMemoryStoryStore, PostgresStoryStore, StoryStore
+from novel_forge.v2 import (
+    InMemoryStoryStore,
+    PostgresStoryStore,
+    StoryStore,
+    prepare_blueprint_freeze,
+)
 from novel_forge.v2.storage import _SCHEMA_DDL
 
 TABLES = (
@@ -26,6 +32,7 @@ TABLES = (
     "scene_drafts",
     "chapter_artifacts",
     "llm_traces",
+    "book_blueprints",
 )
 
 
@@ -134,6 +141,65 @@ def test_world_summary_length_is_validated_in_characters():
     with pytest.raises(ValidationError) as error:
         StateLedger.model_validate(payload)
     assert error.value.errors()[0]["loc"] == ("world_rules_summary",)
+
+
+def test_frozen_blueprint_store_contract(
+    store, book_id, other_book_id, blueprint_factory
+):
+    first = blueprint_factory(book_id)
+    second = first.model_copy(update={"title": "后续冻结"})
+    _, first_manifest = prepare_blueprint_freeze(first, store.workspace_dir, "first")
+    _, second_manifest = prepare_blueprint_freeze(second, store.workspace_dir, "second")
+    assert store.get_latest_frozen_blueprint(book_id) is None
+    store.save_frozen_blueprint(second, second_manifest)
+    store.save_frozen_blueprint(first, first_manifest)
+    store.save_frozen_blueprint(first, first_manifest)
+    assert store.get_latest_frozen_blueprint(book_id) == (second, second_manifest)
+    assert store.get_latest_frozen_blueprint(other_book_id) is None
+    assert store.get_latest_frozen_blueprint(
+        book_id, blueprint_sha256=first_manifest.blueprint_sha256
+    ) == (first, first_manifest)
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_frozen_blueprint(
+            second, second_manifest.model_copy(update={"freeze_id": "first"})
+        )
+    with pytest.raises(ValueError, match="SHA-256"):
+        store.save_frozen_blueprint(first, second_manifest)
+    read, _ = store.get_latest_frozen_blueprint(book_id)
+    read.title = "读者改动"
+    store.save_ledger_snapshot(make_ledger(0, book_id))
+    store.rollback_to_chapter(book_id, 0)
+    assert store.get_latest_frozen_blueprint(book_id) == (second, second_manifest)
+
+
+def test_committed_pacing_append_is_idempotent_and_updates_both_mirrors(store, book_id):
+    ledger = make_ledger(1, book_id)
+    store.save_ledger_snapshot(ledger)
+    observation = PacingObservation(
+        chapter_no=1,
+        scene_count=3,
+        cast_ids=["船工", "守门人"],
+        two_person_loop_streak=1,
+        conflict_tags=["渡口争执"],
+        pacing_guidance=[],
+    )
+    with pytest.raises(RuntimeError, match="committed chapter"):
+        store.append_pacing_observation(ledger, observation)
+    store.save_chapter_artifact(book_id, 1, status="committed", polished_prose="定稿")
+    updated = store.append_pacing_observation(ledger, observation)
+    assert updated.pacing_history == [observation]
+    assert store.append_pacing_observation(ledger, observation) == updated
+    assert store.get_ledger(book_id, 1) == updated
+    directory = store.workspace_dir / book_id
+    for filename in ("ch01_ledger.json", "ledger_ch01.json"):
+        assert (
+            StateLedger.model_validate_json((directory / filename).read_bytes())
+            == updated
+        )
+    with pytest.raises(ValueError, match="immutable"):
+        store.append_pacing_observation(
+            updated, observation.model_copy(update={"scene_count": 4})
+        )
 
 
 def test_snapshots_accumulate_and_only_the_last_three_chapters_are_in_the_working_view(
@@ -579,12 +645,28 @@ def test_postgres_schema_and_snapshot_readback_across_store_instances(
         ("chapter_artifacts", "audit_issues_json", "jsonb"),
         ("chapter_artifacts", "committed_deltas_json", "jsonb"),
         ("llm_traces", "evidence_json", "jsonb"),
+        ("book_blueprints", "blueprint_json", "jsonb"),
+        ("book_blueprints", "manifest_json", "jsonb"),
     }
 
     ledger = make_ledger(1, book_id)
     postgres_store.save_ledger_snapshot(ledger)
     reopened = PostgresStoryStore(None, postgres_store.workspace_dir, role="test")
     assert reopened.get_ledger(book_id, 1) == ledger
+
+
+@pytest.mark.postgres
+def test_postgres_blueprint_readback_across_store_instances(
+    postgres_url, postgres_store, book_id, blueprint_factory
+):
+    blueprint = blueprint_factory(book_id)
+    _, manifest = prepare_blueprint_freeze(blueprint, postgres_store.workspace_dir)
+    postgres_store.save_frozen_blueprint(blueprint, manifest)
+    reopened = PostgresStoryStore(
+        postgres_url, postgres_store.workspace_dir, role="test"
+    )
+    reopened.ensure_schema()
+    assert reopened.get_latest_frozen_blueprint(book_id) == (blueprint, manifest)
 
 
 @pytest.mark.postgres

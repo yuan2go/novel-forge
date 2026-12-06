@@ -13,6 +13,14 @@ from pydantic import BaseModel
 
 from novel_forge.infrastructure.environment import RuntimeEnvironment
 
+from .blueprint import (
+    BlueprintBuilder,
+    _atomic_text,
+    blueprint_directory,
+    latest_blueprint_freeze_dir,
+    prepare_blueprint_freeze,
+    verify_blueprint_freeze,
+)
 from .llm_port import (
     ExistingProviderLLMAdapter,
     LLMClient,
@@ -22,6 +30,7 @@ from .llm_port import (
 )
 from .pipeline import DEFAULT_CONFIG, ChapterPipeline
 from .storage import PostgresStoryStore, StoryStore
+from .validator import BlueprintValidator
 
 _MODEL_STEPS = {"plan", "draft", "patch-scene", "finalize", "run"}
 
@@ -35,8 +44,24 @@ def make_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("init")
     command.add_argument("book_id")
-    command.add_argument("brief_path", type=Path)
+    source = command.add_mutually_exclusive_group(required=True)
+    source.add_argument("brief_path", type=Path, nargs="?")
+    source.add_argument("--from-blueprint", type=Path)
     command.add_argument("--style-anchor", type=Path, required=True)
+    blueprint = commands.add_parser("blueprint").add_subparsers(
+        dest="blueprint_command", required=True
+    )
+    draft = blueprint.add_parser("draft")
+    draft.add_argument("book_id")
+    draft.add_argument("--premise", type=Path, required=True)
+    draft.add_argument("--title")
+    draft.add_argument(
+        "--step", choices=("theme", "outline", "arcs", "all"), default="all"
+    )
+    blueprint.add_parser("verify").add_argument("book_id")
+    freeze = blueprint.add_parser("freeze")
+    freeze.add_argument("book_id")
+    freeze.add_argument("--freeze-id")
     for name in ("plan", "draft", "patch-scene", "finalize", "run"):
         command = commands.add_parser(name)
         command.add_argument("book_id")
@@ -108,7 +133,7 @@ class _JsonTransportClient:
 
 
 class _StageProviderClient:
-    def __init__(self, store: StoryStore) -> None:
+    def __init__(self, store: StoryStore | None) -> None:
         self._store = store
         self._environment = RuntimeEnvironment.parse(
             os.environ.get("NOVEL_FORGE_ENVIRONMENT", "development")
@@ -200,6 +225,35 @@ def _print_llm_summary(store: StoryStore, book_id: str, chapter_no: int) -> None
         )
 
 
+def _blueprint_draft(
+    args: argparse.Namespace, workspace: Path, llm: LLMClient | None
+) -> None:
+    builder = BlueprintBuilder(
+        llm if llm is not None else _StageProviderClient(None),
+        BlueprintValidator(),
+        args.config_dir / "prompts",
+        workspace,
+    )
+    book_id = args.book_id
+    directory = blueprint_directory(workspace, book_id)
+    if args.title is not None and not args.title.strip():
+        raise ValueError("蓝图书名不可为空。")
+    match args.step:
+        case "theme" | "all":
+            premise = args.premise.read_text(encoding="utf-8-sig")
+            if args.step == "all":
+                builder.draft_all(book_id, premise)
+            else:
+                builder.draft_theme_world(book_id, premise)
+        case "outline":
+            builder.draft_outline_cast(book_id)
+        case "arcs":
+            builder.draft_arcs(book_id)
+    if args.title is not None:
+        _atomic_text(directory / "title.txt", args.title.strip() + "\n")
+    print(directory)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -209,6 +263,20 @@ def main(
 ) -> int:
     args = make_parser().parse_args(argv)
     try:
+        workspace = (
+            store.workspace_dir if store is not None else None
+        ) or args.workspace
+        if args.command == "blueprint":
+            if args.blueprint_command == "draft":
+                _blueprint_draft(args, workspace, llm)
+                return 0
+            if args.blueprint_command == "verify":
+                directory = latest_blueprint_freeze_dir(workspace, args.book_id)
+                blueprint, manifest = verify_blueprint_freeze(directory)
+                if blueprint.book_id != args.book_id:
+                    raise ValueError("冻结蓝图的 book_id 与工作区不一致。")
+                print(f"{directory} {manifest.blueprint_sha256}")
+                return 0
         if store is None:
             dsn = os.environ.get("NOVEL_FORGE_DATABASE_URL", "").strip()
             if not dsn:
@@ -226,8 +294,40 @@ def main(
         book_id = args.book_id
         match args.command:
             case "init":
-                pipeline.init_book(book_id, args.brief_path, args.style_anchor)
+                if args.from_blueprint is None:
+                    pipeline.init_book(book_id, args.brief_path, args.style_anchor)
+                else:
+                    freeze_dir = args.from_blueprint
+                    if freeze_dir == Path("latest"):
+                        frozen = store.get_latest_frozen_blueprint(book_id)
+                        freeze_dir = (
+                            Path(frozen[1].blueprint_path).parent
+                            if frozen is not None
+                            else latest_blueprint_freeze_dir(workspace, book_id)
+                        )
+                    pipeline.init_book_from_blueprint(
+                        book_id, freeze_dir, args.style_anchor
+                    )
                 print(f"{book_id} 已初始化第 0 章。")
+            case "blueprint":
+                directory = blueprint_directory(workspace, book_id)
+                title_path = directory / "title.txt"
+                if title_path.resolve() != title_path:
+                    raise ValueError("蓝图书名文件不可使用链接。")
+                title = (
+                    title_path.read_text(encoding="utf-8-sig").strip()
+                    if title_path.is_file()
+                    else book_id
+                )
+                builder = BlueprintBuilder(
+                    None, BlueprintValidator(), args.config_dir / "prompts", workspace
+                )
+                blueprint = builder.assemble_blueprint(book_id, title)
+                directory, manifest = prepare_blueprint_freeze(
+                    blueprint, workspace, args.freeze_id
+                )
+                store.save_frozen_blueprint(blueprint, manifest)
+                print(f"{directory} {manifest.blueprint_sha256}")
             case "plan":
                 plan = pipeline.plan(book_id, args.chapter_no)
                 print(plan.model_dump_json(indent=2))

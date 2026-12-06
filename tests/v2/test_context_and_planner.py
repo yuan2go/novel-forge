@@ -90,7 +90,7 @@ def make_plan(chapter_no=2, *, planned_deltas=2):
                 scene_no=number,
                 location="码头",
                 cast_ids=["船主", "守门人"],
-                goal="赶在涨水前找到守门人",
+                goal=f"赶在涨水前核对第 {number} 处值守点",
                 obstacle="石阶被倒下的木桩封住",
                 turn="船主把账簿托出水面",
                 concrete_details=["裂开的账簿铜角"],

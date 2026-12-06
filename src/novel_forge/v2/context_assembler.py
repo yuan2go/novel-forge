@@ -1,10 +1,11 @@
-"""CONSTRAINT: V2 writing context comes from the book's ledger, working prose, and local style anchor."""
+"""CONSTRAINT: V2 stage context exposes only the frozen blueprint fields each stage needs."""
 
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from .models import (
+    BookBlueprint,
     ChapterPlan,
     CharacterState,
     InformationGap,
@@ -12,13 +13,40 @@ from .models import (
     SceneCard,
     StateDelta,
     StateLedger,
+    StoryTruth,
 )
+from .pacing import arc_emotions, arcs_for_chapter
 from .storage import StoryStore
 
 _HOOK_ORDER = {"immediate": 0, "arc": 1, "long_term": 2}
 _STYLE_ANCHOR = (
     Path(__file__).resolve().parents[3] / "config" / "v2_lean" / "style_anchor.md"
 )
+
+
+def frozen_blueprint_for_ledger(
+    store: StoryStore, ledger: StateLedger
+) -> BookBlueprint | None:
+    record = (
+        store.get_latest_frozen_blueprint(
+            ledger.book_id, blueprint_sha256=ledger.blueprint_sha256
+        )
+        if ledger.blueprint_sha256 is not None
+        else store.get_latest_frozen_blueprint(ledger.book_id)
+    )
+    if record is not None:
+        return record[0]
+    if ledger.blueprint_sha256 is not None:
+        raise LookupError(f"找不到账本绑定的冻结蓝图 {ledger.blueprint_sha256}。")
+    return None
+
+
+def _unrevealed_truths(blueprint: BookBlueprint, chapter_no: int) -> list[StoryTruth]:
+    return [
+        truth
+        for truth in blueprint.ground_truths
+        if truth.early_leak_forbidden and chapter_no < truth.reveal_window_start
+    ]
 
 
 def extract_tail_prose(prose: str, max_chars: int = 1500) -> str:
@@ -57,9 +85,14 @@ class PlanningContext:
     open_hooks: list[OpenHook]
     recent_deltas: list[StateDelta]
     recent_delta_chapters: list[int]
+    blueprint_slice: dict[str, object] | None = None
 
     @property
     def volume_arc_goal(self) -> str:
+        if self.blueprint_slice is not None:
+            goal = self.blueprint_slice["volume_goal"]
+            if isinstance(goal, str):
+                return goal
         return self.ledger.volume_arc_goal
 
 
@@ -75,6 +108,7 @@ class SceneContext:
     physical_scene_anchor: str
     next_scene_head: str
     style_anchor: str
+    blueprint_slice: dict[str, object] | None = None
 
 
 class ContextAssembler:
@@ -134,17 +168,88 @@ class ContextAssembler:
             if artifact is not None and artifact.committed_deltas:
                 deltas.extend(artifact.committed_deltas)
                 delta_chapters.append(previous_chapter)
+        gaps = self._active_info_gaps(ledger)
+        blueprint = frozen_blueprint_for_ledger(self._store, ledger)
+        blueprint_slice = None
+        if blueprint is not None:
+            forbidden = _unrevealed_truths(blueprint, chapter_no)
+            gaps = self._visible_gaps(gaps, forbidden)
+            active_ids = {char.char_id for char in active_characters}
+            blueprint_slice = {
+                "theme": blueprint.theme.model_dump(mode="json"),
+                "volume_goal": next(
+                    (
+                        volume.volume_goal
+                        for volume in blueprint.volumes
+                        if volume.chapter_start <= chapter_no <= volume.chapter_end
+                    ),
+                    None,
+                ),
+                "arcs": [
+                    arc.model_dump(mode="json")
+                    for arc in arcs_for_chapter(blueprint, chapter_no)
+                ],
+                "reveal_allowed": [
+                    truth.model_dump(mode="json")
+                    for truth in blueprint.ground_truths
+                    if truth.reveal_window_start
+                    <= chapter_no
+                    <= truth.reveal_window_end
+                ],
+                "early_leak_forbidden": [
+                    truth.model_dump(mode="json") for truth in forbidden
+                ],
+                "character_arcs": {
+                    char.char_id: char.model_dump(
+                        include={"desire", "need", "false_belief"}
+                    )
+                    for char in blueprint.characters
+                    if char.char_id in active_ids
+                },
+                "pacing_guidance": ledger.pacing_history[-1].pacing_guidance
+                if ledger.pacing_history
+                else [],
+            }
         return PlanningContext(
             book_id=book_id,
             chapter_no=chapter_no,
             ledger=ledger,
             previous_chapter_tail=extract_tail_prose(previous or ""),
             active_characters=active_characters,
-            active_info_gaps=self._active_info_gaps(ledger),
+            active_info_gaps=gaps,
             open_hooks=open_hooks,
             recent_deltas=deltas,
             recent_delta_chapters=delta_chapters,
+            blueprint_slice=blueprint_slice,
         )
+
+    @staticmethod
+    def _visible_gaps(
+        gaps: list[InformationGap], forbidden: list[StoryTruth]
+    ) -> list[InformationGap]:
+        forbidden_ids = {truth.truth_id for truth in forbidden}
+        forbidden_text = {truth.truth for truth in forbidden}
+        return [
+            gap
+            for gap in gaps
+            if gap.gap_id not in forbidden_ids and gap.fact_truth not in forbidden_text
+        ]
+
+    def build_auditor_slice(
+        self, ledger: StateLedger, chapter_no: int
+    ) -> dict[str, object] | None:
+        blueprint = frozen_blueprint_for_ledger(self._store, ledger)
+        if blueprint is None:
+            return None
+        return {
+            "world_rules": [
+                rule.model_dump(mode="json") for rule in blueprint.world_rules
+            ],
+            "early_leak_forbidden": [
+                truth.model_dump(mode="json")
+                for truth in _unrevealed_truths(blueprint, chapter_no)
+            ],
+        }
 
     def build_scene_context(
         self,
@@ -178,6 +283,18 @@ class ContextAssembler:
             if cast_ids.keys() & gap.holders
             or cast_ids.keys() & gap.misled_targets.keys()
         ]
+        blueprint = frozen_blueprint_for_ledger(self._store, ledger)
+        blueprint_slice = None
+        if blueprint is not None:
+            gaps = self._visible_gaps(gaps, _unrevealed_truths(blueprint, chapter_no))
+            blueprint_slice = {
+                "voice_anchors": {
+                    char.char_id: char.voice_anchors
+                    for char in blueprint.characters
+                    if char.char_id in cast_ids
+                },
+                "arc_emotions": arc_emotions(blueprint, chapter_no),
+            }
         return SceneContext(
             book_id=book_id,
             chapter_no=chapter_no,
@@ -191,4 +308,5 @@ class ContextAssembler:
             ),
             next_scene_head=next_scene_head,
             style_anchor=self._style_anchor_path.read_text(encoding="utf-8-sig"),
+            blueprint_slice=blueprint_slice,
         )

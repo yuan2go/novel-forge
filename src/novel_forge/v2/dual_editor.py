@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from .context_assembler import ContextAssembler
 from .llm_port import (
     LLMClient,
     llm_trace_context,
@@ -72,14 +73,24 @@ class ContinuityAuditor:
         stage = "continuity_audit"
         issues: list[AuditIssue] = []
         try:
+            ledger_json = ledger.model_dump_json(
+                exclude={"blueprint_sha256", "pacing_history"}
+            )
             system, user = render_prompt(
                 self._prompts_dir,
                 "auditor",
-                ledger=ledger.model_dump_json(),
+                ledger=ledger_json,
                 plan=plan.model_dump_json(),
                 prose=prose,
                 schema=json.dumps(_AuditReport.model_json_schema(), ensure_ascii=False),
             )
+            blueprint_slice = ContextAssembler(self._store).build_auditor_slice(
+                ledger, plan.chapter_no
+            )
+            if blueprint_slice is not None:
+                user += "\n\n## 冻结蓝图核查依据\n\n" + json.dumps(
+                    blueprint_slice, ensure_ascii=False, indent=2
+                )
             with llm_trace_context(self._store, book_id, plan.chapter_no) as trace:
                 try:
                     result = trace.complete(

@@ -113,7 +113,9 @@ class StateDeltaExtractor:
             "extractor",
             chapter_no=chapter_no,
             prose=final_prose,
-            ledger=previous.model_dump_json(),
+            ledger=previous.model_dump_json(
+                exclude={"blueprint_sha256", "pacing_history"}
+            ),
             schema=schema,
         )
         stage = "delta_extraction"

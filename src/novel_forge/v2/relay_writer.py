@@ -39,6 +39,8 @@ def _render_scene(
         "inherited_consequence": plan.inherited_consequence,
         "core_conflict": plan.core_conflict,
     }
+    if context.blueprint_slice is not None:
+        scene_input["frozen_blueprint"] = context.blueprint_slice
     ending = (
         "\n\n## 末场悬念意图（ending_hook_final_beat）\n\n"
         + plan.ending_hook_final_beat

@@ -5,11 +5,21 @@ from collections import defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .context_assembler import ContextAssembler
+from .blueprint import blueprint_to_initial_ledger, verify_blueprint_freeze
+from .context_assembler import ContextAssembler, frozen_blueprint_for_ledger
 from .delta_extractor import StateDeltaExtractor
 from .dual_editor import ContinuityAuditor, ProsePolisher
 from .llm_port import LLMClient, text_digest
-from .models import AuditIssue, AuditRepair, ChapterPlan, SceneDraft, StateLedger
+from .models import (
+    AuditIssue,
+    AuditRepair,
+    BookBlueprint,
+    ChapterPlan,
+    FrozenBlueprintManifest,
+    SceneDraft,
+    StateLedger,
+)
+from .pacing import PacingObserver
 from .planner import ConflictPlanner
 from .relay_writer import SceneRelayWriter
 from .storage import SceneDraftConflictError, StoryStore
@@ -142,14 +152,32 @@ class ChapterPipeline:
     def init_book(
         self, book_id: str, brief_path: Path, style_anchor_path: Path
     ) -> StateLedger:
+        return self._initialize(_brief_ledger(book_id, brief_path), style_anchor_path)
+
+    def init_book_from_blueprint(
+        self, book_id: str, freeze_dir: Path, style_anchor_path: Path
+    ) -> StateLedger:
+        blueprint, manifest = verify_blueprint_freeze(freeze_dir)
+        if book_id != blueprint.book_id:
+            raise ValueError("冻结蓝图的 book_id 与待初始化故事不一致。")
+        ledger = blueprint_to_initial_ledger(blueprint, manifest)
+        return self._initialize(ledger, style_anchor_path, (blueprint, manifest))
+
+    def _initialize(
+        self,
+        ledger: StateLedger,
+        style_anchor_path: Path,
+        frozen: tuple[BookBlueprint, FrozenBlueprintManifest] | None = None,
+    ) -> StateLedger:
         style = style_anchor_path.read_text(encoding="utf-8-sig")
         if not style.strip():
             raise ValueError("文风样章为空。")
-        ledger = _brief_ledger(book_id, brief_path)
-        target = self._book_dir(book_id) / "style_anchor.md"
-        current = self.store.get_ledger(book_id)
+        target = self._book_dir(ledger.book_id) / "style_anchor.md"
+        current = self.store.get_ledger(ledger.book_id)
         if current is not None and current.current_chapter > 0:
             raise ValueError("已有入账章节的故事不能重新初始化。")
+        if frozen is not None:
+            self.store.save_frozen_blueprint(*frozen)
         self.store.save_ledger_snapshot(ledger)
         _atomic_text(target, style)
         return ledger
@@ -178,6 +206,7 @@ class ChapterPipeline:
         self, book_id: str, chapter_no: int, *, reread: bool = False
     ) -> ChapterPlan:
         ledger = self._frontier(book_id, chapter_no)
+        saved = self.store.get_latest_plan(book_id, chapter_no)
         if reread:
             path = self._book_dir(book_id) / f"ch{chapter_no:02d}_plan.json"
             if path.is_symlink():
@@ -186,12 +215,17 @@ class ChapterPipeline:
                 path.read_bytes().decode("utf-8-sig")
             )
         else:
-            plan = self.store.get_latest_plan(book_id, chapter_no)
+            plan = saved
         if plan is None:
             raise LookupError("请先生成本章规划。")
         if plan.chapter_no != chapter_no:
             raise ValueError(f"规划章节号必须为 {chapter_no}。")
-        result = self._validator.validate_plan(plan, ledger)
+        # COMPATIBILITY: A stored legacy plan can complete under the gate that admitted it.
+        result = self._validator.validate_plan(
+            plan,
+            ledger,
+            enforce_scene_coverage=ledger.blueprint_sha256 is not None or plan != saved,
+        )
         if not result.passed:
             raise ValueError("\n".join(result.errors))
         if reread:
@@ -343,7 +377,9 @@ class ChapterPipeline:
             and artifact.status == "committed"
         ):
             self.store.sync_chapter_mirrors(book_id, chapter_no)
-            return existing
+            return self._record_pacing(
+                existing, self.store.get_latest_plan(book_id, chapter_no)
+            )
         plan = self._checked_plan(book_id, chapter_no)
         prior = self._frontier(book_id, chapter_no)
         drafts = self.store.get_scene_drafts(book_id, chapter_no)
@@ -405,7 +441,7 @@ class ChapterPipeline:
         final = ProsePolisher(self.store, client, self._prompts_dir).polish(
             book_id, plan, raw
         )
-        return StateDeltaExtractor(
+        ledger = StateDeltaExtractor(
             self.store, client, self._prompts_dir
         ).extract_and_commit(
             book_id,
@@ -417,6 +453,21 @@ class ChapterPipeline:
             expected_drafts=drafts,
             expected_ledger=prior,
         )
+        return self._record_pacing(ledger, plan)
+
+    def _record_pacing(
+        self, ledger: StateLedger, plan: ChapterPlan | None
+    ) -> StateLedger:
+        chapter_no = ledger.current_chapter
+        if plan is None or any(
+            item.chapter_no == chapter_no for item in ledger.pacing_history
+        ):
+            return ledger
+        blueprint = frozen_blueprint_for_ledger(self.store, ledger)
+        observation = PacingObserver(blueprint).observe_chapter(
+            chapter_no, plan, ledger
+        )
+        return self.store.append_pacing_observation(ledger, observation)
 
     def rollback(self, book_id: str, chapter_no: int) -> StateLedger:
         ledger = self.store.get_ledger(book_id, chapter_no)

@@ -16,12 +16,16 @@ from typing import TYPE_CHECKING, ContextManager, Protocol
 
 from pydantic import BaseModel, JsonValue
 
+from .blueprint import validate_freeze_binding
 from .models import (
     AuditIssue,
     AuditRepair,
+    BookBlueprint,
     ChapterArtifact,
     ChapterPlan,
     ChapterStatus,
+    FrozenBlueprintManifest,
+    PacingObservation,
     SceneDraft,
     StateDelta,
     StateLedger,
@@ -52,7 +56,16 @@ class StoryStore(Protocol):
     workspace_dir: Path | None
 
     def ensure_schema(self) -> None: ...
+    def save_frozen_blueprint(
+        self, blueprint: BookBlueprint, manifest: FrozenBlueprintManifest
+    ) -> None: ...
+    def get_latest_frozen_blueprint(
+        self, book_id: str, *, blueprint_sha256: str | None = None
+    ) -> tuple[BookBlueprint, FrozenBlueprintManifest] | None: ...
     def save_ledger_snapshot(self, ledger: StateLedger) -> None: ...
+    def append_pacing_observation(
+        self, ledger: StateLedger, observation: PacingObservation
+    ) -> StateLedger: ...
     def get_ledger(
         self, book_id: str, chapter_no: int | None = None
     ) -> StateLedger | None: ...
@@ -206,6 +219,16 @@ CREATE TABLE IF NOT EXISTS {schema}.llm_traces (
     PRIMARY KEY (trace_id, span_id)
 );
 
+CREATE TABLE IF NOT EXISTS {schema}.book_blueprints (
+    book_id TEXT NOT NULL,
+    freeze_id TEXT NOT NULL,
+    blueprint_sha256 TEXT NOT NULL,
+    blueprint_json JSONB NOT NULL CHECK (jsonb_typeof(blueprint_json) = 'object'),
+    manifest_json JSONB NOT NULL CHECK (jsonb_typeof(manifest_json) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, freeze_id)
+);
+
 ALTER TABLE {schema}.ledger_snapshots
     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE {schema}.chapter_plans
@@ -230,6 +253,31 @@ def _assert_same_snapshot(existing: StateLedger, ledger: StateLedger) -> None:
             f"ledger snapshot for book_id {ledger.book_id!r}, "
             f"chapter_no {ledger.current_chapter} is immutable"
         )
+
+
+def _append_observation(
+    existing: StateLedger | None,
+    artifact: ChapterArtifact | None,
+    expected: StateLedger,
+    observation: PacingObservation,
+) -> StateLedger:
+    chapter = observation.chapter_no
+    if (
+        chapter < 1
+        or chapter != expected.current_chapter
+        or existing is None
+        or artifact is None
+        or artifact.status != "committed"
+    ):
+        raise SceneDraftConflictError("Pacing requires the matching committed chapter")
+    if observation in existing.pacing_history:
+        return existing
+    _assert_same_snapshot(existing, expected)
+    if any(item.chapter_no >= chapter for item in existing.pacing_history):
+        raise ValueError(f"Pacing observation for chapter_no {chapter} is immutable")
+    return existing.model_copy(
+        update={"pacing_history": [*existing.pacing_history, observation]}
+    ).model_copy(deep=True)
 
 
 def _json_mirror(model: BaseModel | None) -> str | None:
@@ -430,6 +478,9 @@ class _WorkspaceStoryStore(ABC):
 
 @dataclass(slots=True)
 class _BookHistory:
+    blueprints: dict[str, tuple[BookBlueprint, FrozenBlueprintManifest]] = field(
+        default_factory=dict
+    )
     ledgers: dict[int, StateLedger] = field(default_factory=dict)
     plans: dict[int, list[_PlanRevision]] = field(default_factory=dict)
     drafts: dict[tuple[int, int], list[SceneDraft]] = field(default_factory=dict)
@@ -445,6 +496,60 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
 
     def ensure_schema(self) -> None:
         return None
+
+    def save_frozen_blueprint(
+        self, blueprint: BookBlueprint, manifest: FrozenBlueprintManifest
+    ) -> None:
+        record = blueprint.model_copy(deep=True), manifest.model_copy(deep=True)
+        validate_freeze_binding(*record)
+        self._book_directory(manifest.book_id)
+        with self._lock:
+            history = self._books.setdefault(manifest.book_id, _BookHistory())
+            if history.blueprints.setdefault(manifest.freeze_id, record) != record:
+                raise ValueError(
+                    f"Blueprint freeze {manifest.freeze_id!r} is immutable"
+                )
+
+    def get_latest_frozen_blueprint(
+        self, book_id: str, *, blueprint_sha256: str | None = None
+    ) -> tuple[BookBlueprint, FrozenBlueprintManifest] | None:
+        with self._lock:
+            history = self._books.get(book_id)
+            if history is None:
+                return None
+            record = max(
+                (
+                    pair
+                    for pair in history.blueprints.values()
+                    if blueprint_sha256 is None
+                    or pair[1].blueprint_sha256 == blueprint_sha256
+                ),
+                key=lambda pair: (pair[1].frozen_at, pair[1].freeze_id),
+                default=None,
+            )
+            return deepcopy(record)
+
+    def append_pacing_observation(
+        self, ledger: StateLedger, observation: PacingObservation
+    ) -> StateLedger:
+        book_id, chapter = ledger.book_id, ledger.current_chapter
+        directory = self._book_directory(book_id)
+        with self._lock:
+            history = self._books.get(book_id)
+            updated = _append_observation(
+                history.ledgers.get(chapter) if history else None,
+                history.artifacts.get(chapter) if history else None,
+                ledger,
+                observation,
+            )
+            assert history is not None
+            history.ledgers[chapter] = updated
+            mirrors = {
+                "ledger.json": _json_mirror(updated),
+                "committed_ledger": _json_mirror(updated),
+            }
+            self._publish(directory, chapter, mirrors)
+            return updated.model_copy(deep=True)
 
     def save_ledger_snapshot(self, ledger: StateLedger) -> None:
         ledger = StateLedger.model_validate(ledger.model_dump())
@@ -725,6 +830,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             history = self._books.get(book_id)
             if history:
                 self._books[book_id] = _BookHistory(
+                    blueprints=history.blueprints,
                     ledgers={
                         key: value
                         for key, value in history.ledgers.items()
@@ -854,6 +960,110 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                     except BaseException:
                         db.close()
                         raise
+
+    def save_frozen_blueprint(
+        self, blueprint: BookBlueprint, manifest: FrozenBlueprintManifest
+    ) -> None:
+        blueprint, manifest = (
+            blueprint.model_copy(deep=True),
+            manifest.model_copy(deep=True),
+        )
+        validate_freeze_binding(blueprint, manifest)
+        self._book_directory(manifest.book_id)
+        key = manifest.book_id, manifest.freeze_id
+        values = blueprint.model_dump(mode="json"), manifest.model_dump(mode="json")
+        with self._book_connection(manifest.book_id) as db, db.transaction():
+            write = self._execute(
+                db,
+                """
+                INSERT INTO {schema}.book_blueprints
+                    (book_id, freeze_id, blueprint_sha256, blueprint_json, manifest_json)
+                VALUES (%s, %s, %s, %s, %s) ON CONFLICT (book_id, freeze_id) DO NOTHING
+                """,
+                (
+                    *key,
+                    manifest.blueprint_sha256,
+                    *(self._jsonb(item) for item in values),
+                ),
+            )
+            if write.rowcount == 0:
+                existing = self._execute(
+                    db,
+                    """
+                    SELECT blueprint_sha256, blueprint_json, manifest_json
+                    FROM {schema}.book_blueprints WHERE book_id = %s AND freeze_id = %s
+                    """,
+                    key,
+                ).fetchone()
+                if existing != (manifest.blueprint_sha256, *values):
+                    raise ValueError(
+                        f"Blueprint freeze {manifest.freeze_id!r} is immutable"
+                    )
+
+    def get_latest_frozen_blueprint(
+        self, book_id: str, *, blueprint_sha256: str | None = None
+    ) -> tuple[BookBlueprint, FrozenBlueprintManifest] | None:
+        with self._connection() as db:
+            row = self._execute(
+                db,
+                """
+                SELECT freeze_id, blueprint_sha256, blueprint_json, manifest_json
+                FROM {schema}.book_blueprints
+                WHERE book_id = %s AND (%s::text IS NULL OR blueprint_sha256 = %s)
+                ORDER BY manifest_json->>'frozen_at' COLLATE "C" DESC, freeze_id COLLATE "C" DESC
+                LIMIT 1
+                """,
+                (book_id, blueprint_sha256, blueprint_sha256),
+            ).fetchone()
+        if row is None:
+            return None
+        freeze_id, digest, blueprint_json, manifest_json = row
+        blueprint = BookBlueprint.model_validate(blueprint_json)
+        manifest = FrozenBlueprintManifest.model_validate(manifest_json)
+        if (manifest.book_id, manifest.freeze_id, manifest.blueprint_sha256) != (
+            book_id,
+            freeze_id,
+            digest,
+        ):
+            raise ValueError(
+                "Stored blueprint freeze identity does not match its manifest"
+            )
+        validate_freeze_binding(blueprint, manifest)
+        return blueprint, manifest
+
+    def append_pacing_observation(
+        self, ledger: StateLedger, observation: PacingObservation
+    ) -> StateLedger:
+        book_id, chapter = ledger.book_id, ledger.current_chapter
+        directory = self._book_directory(book_id)
+        with self._book_connection(book_id) as db:
+            with db.transaction():
+                existing = self._read_ledger(db, book_id, chapter)
+                updated = _append_observation(
+                    existing,
+                    self._read_artifact(db, book_id, chapter),
+                    ledger,
+                    observation,
+                )
+                if updated != existing:
+                    self._execute(
+                        db,
+                        """
+                        UPDATE {schema}.ledger_snapshots SET ledger_json = %s
+                        WHERE book_id = %s AND chapter_no = %s
+                        """,
+                        (
+                            self._jsonb(updated.model_dump(mode="json")),
+                            book_id,
+                            chapter,
+                        ),
+                    )
+            mirrors = {
+                "ledger.json": _json_mirror(updated),
+                "committed_ledger": _json_mirror(updated),
+            }
+            self._publish(directory, chapter, mirrors)
+            return updated
 
     def save_ledger_snapshot(self, ledger: StateLedger) -> None:
         ledger = StateLedger.model_validate(ledger.model_dump())
