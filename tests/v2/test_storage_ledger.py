@@ -18,6 +18,7 @@ from novel_forge.v2.models import (
     PacingObservation,
     StateDelta,
     StateLedger,
+    VolumeArcFreeze,
 )
 from novel_forge.v2 import (
     InMemoryStoryStore,
@@ -25,6 +26,7 @@ from novel_forge.v2 import (
     StoryStore,
     prepare_blueprint_freeze,
 )
+from novel_forge.v2.blueprint import volume_arcs_digest
 from novel_forge.v2.storage import _SCHEMA_DDL
 
 TABLES = (
@@ -35,6 +37,7 @@ TABLES = (
     "chapter_artifacts",
     "llm_traces",
     "book_blueprints",
+    "volume_arc_freezes",
 )
 
 
@@ -650,6 +653,8 @@ def test_postgres_schema_and_snapshot_readback_across_store_instances(
         ("llm_traces", "evidence_json", "jsonb"),
         ("book_blueprints", "blueprint_json", "jsonb"),
         ("book_blueprints", "manifest_json", "jsonb"),
+        ("volume_arc_freezes", "arcs_json", "jsonb"),
+        ("volume_arc_freezes", "manifest_json", "jsonb"),
     }
 
     ledger = make_ledger(1, book_id)
@@ -840,3 +845,67 @@ def test_postgres_skeleton_readback_across_store_instances(
     )
     reopened.ensure_schema()
     assert reopened.get_latest_skeleton(book_id, 1) == skeleton
+
+
+def test_volume_arc_freezes_are_immutable_and_scoped(
+    store, book_id, other_book_id, blueprint_factory
+):
+    blueprint = blueprint_factory(book_id)
+    arcs = [blueprint.arcs[-1]]
+    windows = [{"truth_id": "secret", "reveal_window_start": 5, "reveal_window_end": 6}]
+    freeze = VolumeArcFreeze(
+        book_id=book_id,
+        volume_no=2,
+        freeze_id="volume-2",
+        arcs=arcs,
+        calibrated_truth_windows=windows,
+        arcs_sha256=volume_arcs_digest(arcs, windows),
+        frozen_at="2026-12-06T00:00:00+00:00",
+    )
+    baseline = make_ledger(3, book_id)
+    store.save_ledger_snapshot(baseline)
+    store.save_volume_arc_freeze(freeze, expected_ledger=baseline)
+    store.save_volume_arc_freeze(freeze)
+    assert store.get_volume_arc_freezes(book_id) == [freeze]
+    assert store.get_volume_arc_freezes(other_book_id) == []
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_volume_arc_freeze(
+            freeze.model_copy(update={"frozen_at": "2026-12-06T01:00:00+00:00"})
+        )
+    with pytest.raises(ValueError, match="SHA-256"):
+        store.save_volume_arc_freeze(
+            freeze.model_copy(update={"calibrated_truth_windows": []})
+        )
+    store.save_ledger_snapshot(make_ledger(4, book_id))
+    successor = freeze.model_copy(update={"freeze_id": "revised"})
+    with pytest.raises(ValueError, match="前沿已变"):
+        store.save_volume_arc_freeze(successor, expected_ledger=baseline)
+    store.rollback_to_chapter(book_id, 3)
+    store.save_volume_arc_freeze(successor, expected_ledger=baseline)
+    assert {record.freeze_id for record in store.get_volume_arc_freezes(book_id)} == {
+        "volume-2",
+        "revised",
+    }
+
+
+@pytest.mark.postgres
+def test_postgres_volume_arc_freeze_readback_across_instances(
+    postgres_url,
+    postgres_store,
+    book_id,
+    blueprint_factory,
+):
+    arcs = [blueprint_factory(book_id).arcs[-1]]
+    freeze = VolumeArcFreeze(
+        book_id=book_id,
+        volume_no=2,
+        freeze_id="v2",
+        arcs=arcs,
+        arcs_sha256=volume_arcs_digest(arcs, []),
+        frozen_at="2026-12-06T00:00:00+00:00",
+    )
+    postgres_store.save_volume_arc_freeze(freeze)
+    reopened = PostgresStoryStore(
+        postgres_url, postgres_store.workspace_dir, role="test"
+    )
+    assert reopened.get_volume_arc_freezes(book_id) == [freeze]

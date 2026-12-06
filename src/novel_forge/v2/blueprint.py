@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -28,14 +28,19 @@ from .models import (
     FrozenBlueprintManifest,
     InformationGap,
     NarrativeArcSegment,
+    PropState,
     StateLedger,
     StoryTruth,
     ThemeContract,
+    VolumeArcFreeze,
     VolumeBlueprint,
     WorldRule,
 )
 from .prompts import render_prompt
-from .validator import BlueprintValidator, ValidationResult
+from .validator import BlueprintValidator, ValidationResult, arcs_cover_volume
+
+if TYPE_CHECKING:
+    from .storage import StoryStore
 
 _BLUEPRINT_FILE = "frozen_blueprint.json"
 _MANIFEST_FILE = "freeze_manifest.json"
@@ -53,6 +58,7 @@ class _ThemeWorld(BaseModel):
     theme: ThemeContract
     world_rules: list[WorldRule]
     ground_truths: list[StoryTruth]
+    key_props: list[PropState] = Field(default_factory=list)
 
 
 class _OutlineCast(BaseModel):
@@ -176,6 +182,8 @@ class BlueprintBuilder:
         prompts_dir: Path,
         workspace_dir: Path,
         max_retries: int = 2,
+        *,
+        store: "StoryStore | None" = None,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -184,6 +192,7 @@ class BlueprintBuilder:
         self._validator = validator
         self._prompts_dir = prompts_dir
         self._workspace_dir = workspace_dir
+        self._store = store
 
     def _read(self, book_id: str, stage: str, schema: type[_Draft]) -> _Draft:
         path = blueprint_directory(self._workspace_dir, book_id) / _DRAFT_FILES[stage]
@@ -201,11 +210,18 @@ class BlueprintBuilder:
         inputs: dict[str, str],
         schema: type[_Draft],
         validate: Callable[[_Draft], list[str]],
+        *,
+        rolling_draft: Path | None = None,
+        rolling_chapter: int = 0,
     ) -> _Draft:
         if self._llm is None:
             raise ValueError("起草蓝图需要 LLMClient。")
         directory = blueprint_directory(self._workspace_dir, book_id)
-        path = directory / _DRAFT_FILES[stage]
+        path = (
+            rolling_draft
+            if rolling_draft is not None
+            else directory / _DRAFT_FILES[stage]
+        )
         schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
         system, user = render_prompt(
             self._prompts_dir, stage, **inputs, schema=schema_json
@@ -222,9 +238,11 @@ class BlueprintBuilder:
                     + "\n- ".join(errors)
                 )
             with llm_trace_context(
-                sink,
+                self._store
+                if rolling_draft is not None and self._store is not None
+                else sink,
                 book_id,
-                0,
+                rolling_chapter,
                 metadata={
                     "workspace": str(self._workspace_dir.resolve()),
                     "output_schema": schema.__name__.removeprefix("_"),
@@ -233,7 +251,9 @@ class BlueprintBuilder:
                     ].default,
                     "schema_sha256": text_digest(schema_json),
                     "working_draft": str(path),
-                    "next_step": "assemble_blueprint",
+                    "next_step": "freeze_volume_arcs"
+                    if rolling_draft is not None
+                    else "assemble_blueprint",
                     "attempt": attempt,
                 },
             ) as trace:
@@ -331,6 +351,7 @@ class BlueprintBuilder:
             volumes=outline.volumes if outline else [],
             characters=outline.characters if outline else [],
             arcs=arcs.arcs if arcs else [],
+            key_props=theme.key_props,
         )
 
     def draft_theme_world(self, book_id: str, premise_text: str) -> _ThemeWorld:
@@ -356,7 +377,7 @@ class BlueprintBuilder:
             _OutlineCast,
             lambda draft: self._layer_errors(
                 self._assemble(book_id, book_id, theme, draft),
-                ("volumes", "characters"),
+                ("volumes", "characters", "key_props"),
             ),
         )
 
@@ -393,6 +414,146 @@ class BlueprintBuilder:
             raise BlueprintValidationError(result)
         return blueprint
 
+    def roll_volume_arcs(
+        self, book_id: str, volume_no: int, freeze_id: str | None = None
+    ) -> VolumeArcFreeze:
+        store = self._store
+        if store is None:
+            raise ValueError("滚动卷纲需要 StoryStore。")
+        ledger = store.get_ledger(book_id)
+        if ledger is None:
+            raise LookupError("滚动卷纲需要已初始化的账本。")
+        record = store.get_latest_frozen_blueprint(
+            book_id, blueprint_sha256=ledger.blueprint_sha256
+        )
+        if record is None:
+            raise LookupError("找不到已冻结的全书蓝图。")
+        blueprint, manifest = record
+        volume = next(
+            (item for item in blueprint.volumes if item.volume_no == volume_no), None
+        )
+        if volume is None:
+            raise ValueError(f"蓝图没有第 {volume_no} 卷。")
+        identifier = _workspace_name(
+            uuid4().hex if freeze_id is None else freeze_id, "freeze_id"
+        )
+        directory = blueprint_directory(self._workspace_dir, book_id)
+        parent = directory / "volume_freezes" / f"vol{volume_no:02d}"
+        if parent.resolve() != parent:
+            raise ValueError("滚动卷纲冻结目录不可通过链接。")
+        target = parent / identifier
+        freezes = store.get_volume_arc_freezes(book_id)
+        for existing in freezes:
+            if existing.volume_no == volume_no and existing.freeze_id == identifier:
+                if existing.base_blueprint_sha256 != manifest.blueprint_sha256:
+                    raise ValueError("冻结 ID 已用于另一版全书蓝图。")
+                _mirror_volume_freeze(target, existing)
+                return existing
+        prior_end = max(
+            (
+                item.chapter_end
+                for item in blueprint.volumes
+                if item.volume_no < volume_no
+            ),
+            default=0,
+        )
+        if not prior_end <= ledger.current_chapter < volume.chapter_start:
+            raise ValueError("请在前卷入账且目标卷尚未开始时滚动卷纲。")
+        if os.path.lexists(target):
+            raise FileExistsError(f"冻结目录已存在：{target}")
+
+        current = merge_volume_arc_freezes(
+            blueprint, freezes, manifest.blueprint_sha256
+        )
+        timestamp = datetime.now(UTC).isoformat()
+
+        def freeze_for(draft: _Arcs) -> VolumeArcFreeze:
+            windows = [
+                window.model_dump(mode="json")
+                for window in draft.calibrated_truth_windows
+            ]
+            return VolumeArcFreeze(
+                book_id=book_id,
+                volume_no=volume_no,
+                freeze_id=identifier,
+                arcs_sha256=volume_arcs_digest(draft.arcs, windows),
+                arcs=draft.arcs,
+                calibrated_truth_windows=windows,
+                frozen_at=timestamp,
+                base_blueprint_sha256=manifest.blueprint_sha256,
+                based_on_chapter=ledger.current_chapter,
+            )
+
+        def validate(draft: _Arcs) -> list[str]:
+            candidate = freeze_for(draft)
+            try:
+                validate_volume_arc_freeze(candidate)
+            except ValueError as error:
+                return [str(error)]
+            errors = []
+            if not arcs_cover_volume(draft.arcs, volume):
+                errors.append("arcs：滚动弧段须覆盖目标卷的完整章域。")
+            for index, arc in enumerate(draft.arcs):
+                if arc.chapter_mode is None or not any(
+                    item.strip() for item in arc.mandatory_payoffs
+                ):
+                    errors.append(
+                        f"arcs[{index}]：滚动弧段须给出 chapter_mode 与 mandatory_payoffs。"
+                    )
+            existing_truths = {truth.truth_id: truth for truth in current.ground_truths}
+            resolved = {
+                gap.gap_id
+                for gap in ledger.info_gaps.values()
+                if gap.status == "resolved"
+            }
+            resolved.update(
+                truth_id
+                for entry in ledger.archived_chronicle
+                for truth_id in entry.resolved_truth_ids
+            )
+            for window in draft.calibrated_truth_windows:
+                truth = existing_truths.get(window.truth_id)
+                if (
+                    truth is None
+                    or truth.truth_id in resolved
+                    or truth.reveal_window_start <= ledger.current_chapter
+                    or not volume.chapter_start
+                    <= window.reveal_window_start
+                    <= window.reveal_window_end
+                    <= volume.chapter_end
+                ):
+                    errors.append(
+                        f"calibrated_truth_windows.{window.truth_id}：只可校准未披露真相，窗口须落在目标卷。"
+                    )
+            replaced = [item for item in freezes if item.volume_no != volume_no]
+            effective = merge_volume_arc_freezes(
+                blueprint, [*replaced, candidate], manifest.blueprint_sha256
+            )
+            errors.extend(
+                self._validator.validate(effective, require_earlier_arcs=True).errors
+            )
+            return errors
+
+        draft = self._draft(
+            book_id,
+            "blueprint_roll_volume",
+            {
+                "volume": _pretty_json(volume),
+                "blueprint": _pretty_json(current),
+                "ledger": ledger.model_dump_json(
+                    exclude={"pacing_history", "tactics_history"}
+                ),
+            },
+            _Arcs,
+            validate,
+            rolling_draft=directory / f"vol{volume_no:02d}_{identifier}_draft.json",
+            rolling_chapter=volume.chapter_start,
+        )
+        freeze = freeze_for(draft)
+        store.save_volume_arc_freeze(freeze, expected_ledger=ledger)
+        _mirror_volume_freeze(target, freeze)
+        return freeze
+
 
 def _canonical_digest(value: object) -> str:
     return text_digest(
@@ -400,8 +561,126 @@ def _canonical_digest(value: object) -> str:
     )
 
 
+def blueprint_payload(
+    blueprint: BookBlueprint, frozen_sha256: str | None = None
+) -> dict:
+    payload = blueprint.model_dump(mode="json")
+    if (
+        frozen_sha256 is None
+        or payload["key_props"]
+        or any(
+            arc["chapter_mode"] is not None or arc["mandatory_payoffs"]
+            for arc in payload["arcs"]
+        )
+    ):
+        return payload
+    # COMPATIBILITY: Existing immutable freezes predate these three fields.
+    legacy = {
+        **payload,
+        "arcs": [
+            {
+                key: value
+                for key, value in arc.items()
+                if key not in {"chapter_mode", "mandatory_payoffs"}
+            }
+            for arc in payload["arcs"]
+        ],
+    }
+    del legacy["key_props"]
+    return legacy if _canonical_digest(legacy) == frozen_sha256 else payload
+
+
 def blueprint_digest(blueprint: BookBlueprint) -> str:
-    return _canonical_digest(blueprint.model_dump(mode="json"))
+    return _canonical_digest(blueprint_payload(blueprint))
+
+
+def volume_arcs_digest(arcs: list[NarrativeArcSegment], windows: list[dict]) -> str:
+    return _canonical_digest(
+        {
+            "arcs": [arc.model_dump(mode="json") for arc in arcs],
+            "calibrated_truth_windows": windows,
+        }
+    )
+
+
+def validate_volume_arc_freeze(freeze: VolumeArcFreeze) -> None:
+    _workspace_name(freeze.book_id, "book_id")
+    _workspace_name(freeze.freeze_id, "freeze_id")
+    if not freeze.arcs or any(arc.volume_no != freeze.volume_no for arc in freeze.arcs):
+        raise ValueError("arcs：滚动冻结须包含目标卷的叙事弧，且不得替换其他卷。")
+    if freeze.arcs_sha256 != volume_arcs_digest(
+        freeze.arcs, freeze.calibrated_truth_windows
+    ):
+        raise ValueError("滚动卷纲 SHA-256 与冻结清单不一致。")
+    seen = set()
+    for data in freeze.calibrated_truth_windows:
+        window = _TruthWindow.model_validate(data, strict=True)
+        if (
+            window.truth_id in seen
+            or not 1 <= window.reveal_window_start <= window.reveal_window_end
+        ):
+            raise ValueError(
+                f"calibrated_truth_windows.{window.truth_id}：ID 重复或窗口无效。"
+            )
+        seen.add(window.truth_id)
+
+
+def merge_volume_arc_freezes(
+    blueprint: BookBlueprint,
+    freezes: list[VolumeArcFreeze],
+    base_sha256: str,
+) -> BookBlueprint:
+    latest: dict[int, VolumeArcFreeze] = {}
+    for freeze in sorted(freezes, key=lambda item: (item.frozen_at, item.freeze_id)):
+        if freeze.base_blueprint_sha256 in (None, base_sha256):
+            latest[freeze.volume_no] = freeze
+    if not latest:
+        return blueprint
+    arcs = {
+        volume.volume_no: [
+            arc for arc in blueprint.arcs if arc.volume_no == volume.volume_no
+        ]
+        for volume in blueprint.volumes
+    }
+    truths = {truth.truth_id: truth for truth in blueprint.ground_truths}
+    for number, freeze in sorted(latest.items()):
+        arcs[number] = freeze.arcs
+        for window in freeze.calibrated_truth_windows:
+            key = window["truth_id"]
+            if key in truths:
+                truths[key] = truths[key].model_copy(
+                    update={
+                        "reveal_window_start": window["reveal_window_start"],
+                        "reveal_window_end": window["reveal_window_end"],
+                    }
+                )
+    return blueprint.model_copy(
+        update={
+            "arcs": [arc for number in sorted(arcs) for arc in arcs[number]],
+            "ground_truths": list(truths.values()),
+        }
+    )
+
+
+def _mirror_volume_freeze(target: Path, freeze: VolumeArcFreeze) -> None:
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    path = target / "volume_arc_freeze.json"
+    if not target.exists():
+        with TemporaryDirectory(prefix=".volume-freeze-", dir=parent) as temporary:
+            stage = Path(temporary) / target.name
+            _atomic_text(stage / path.name, _pretty_json(freeze))
+            _sync_directory(stage)
+            try:
+                _publish_directory(stage, target)
+            except FileExistsError:
+                pass
+            _sync_directory(parent)
+    if (
+        path.resolve() != path
+        or VolumeArcFreeze.model_validate_json(_read_text(path)) != freeze
+    ):
+        raise ValueError(f"滚动卷纲冻结镜像与数据库不一致：{path}")
 
 
 def validate_freeze_binding(
@@ -409,9 +688,14 @@ def validate_freeze_binding(
 ) -> None:
     if blueprint.book_id != manifest.book_id:
         raise ValueError("冻结清单的 book_id 与蓝图不一致。")
-    if blueprint_digest(blueprint) != manifest.blueprint_sha256:
+    payload = blueprint_payload(blueprint, manifest.blueprint_sha256)
+    if _canonical_digest(payload) != manifest.blueprint_sha256:
         raise ValueError("冻结蓝图 SHA-256 与清单不一致。")
-    _require_valid(blueprint, BlueprintValidator())
+    result = BlueprintValidator.validate(
+        blueprint, require_first_volume_coverage="key_props" in payload
+    )
+    if not result.passed:
+        raise BlueprintValidationError(result)
 
 
 def _publish_directory(stage: Path, target: Path) -> None:
@@ -490,7 +774,11 @@ def prepare_blueprint_freeze(
     parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".freeze-", dir=parent.parent) as temporary:
         stage = Path(temporary) / identifier
-        _atomic_text(stage / _BLUEPRINT_FILE, _pretty_json(blueprint))
+        _atomic_text(
+            stage / _BLUEPRINT_FILE,
+            json.dumps(blueprint_payload(blueprint), ensure_ascii=False, indent=2)
+            + "\n",
+        )
         _atomic_text(stage / _MANIFEST_FILE, _pretty_json(manifest))
         _atomic_text(stage / "blueprint_summary.md", "\n".join(summary) + "\n")
         verify_blueprint_freeze(stage)
@@ -551,6 +839,9 @@ def blueprint_to_initial_ledger(
     )
     first = next(volume for volume in blueprint.volumes if volume.volume_no == 1)
     last_chapter = max(volume.chapter_end for volume in blueprint.volumes)
+    prop_aliases = {
+        alias for prop in blueprint.key_props for alias in (prop.prop_id, prop.name)
+    }
     return StateLedger(
         book_id=blueprint.book_id,
         current_chapter=0,
@@ -563,7 +854,11 @@ def blueprint_to_initial_ledger(
                 status="alive",
                 location=char.initial_location,
                 current_goal=char.desire,
-                resources=char.initial_resources,
+                resources=[
+                    resource
+                    for resource in char.initial_resources
+                    if resource not in prop_aliases
+                ],
                 relationships=char.initial_relationships,
                 last_seen_chapter=0,
             )
@@ -585,4 +880,7 @@ def blueprint_to_initial_ledger(
             )
         },
         blueprint_sha256=manifest.blueprint_sha256,
+        props={
+            prop.prop_id: prop.model_copy(deep=True) for prop in blueprint.key_props
+        },
     )

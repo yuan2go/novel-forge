@@ -2,7 +2,11 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ChapterMode = Literal["setup", "escalation", "reversal", "volume_climax", "finale"]
+CLOSURE_MODES = frozenset({"volume_climax", "finale"})
+CLOSURE_HOOKS = frozenset({"volume_closure", "series_finale"})
 
 ChapterStatus = Literal["planned", "drafted", "polished", "committed"]
 
@@ -67,6 +71,39 @@ class NarrativeArcSegment(BaseModel):
     emotion_curve: list[str]
     arc_cadence: str
     related_arc_ids: list[str] = Field(default_factory=list)
+    chapter_mode: ChapterMode | None = None
+    mandatory_payoffs: list[str] = Field(default_factory=list)
+
+
+class PropState(BaseModel):
+    prop_id: str
+    name: str
+    holder_id: str | None = None
+    location: str | None = None
+    condition: str = "完好"
+    last_changed_chapter: int = Field(default=0, ge=0)
+
+    @field_validator("holder_id", "location")
+    @classmethod
+    def _clean_position(cls, value: str | None) -> str | None:
+        return (value.strip() or None) if value is not None else None
+
+    @model_validator(mode="after")
+    def _require_position(self) -> "PropState":
+        if self.holder_id is not None:
+            self.location = None
+        elif self.location is None:
+            raise ValueError("道具须有唯一持有者或明确地点。")
+        return self
+
+
+class PropPatch(BaseModel):
+    prop_id: str
+    name: str | None = None
+    holder_id: str | None = None
+    location: str | None = None
+    condition: str | None = None
+    transfer_evidence: str = ""
 
 
 class BookBlueprint(BaseModel):
@@ -79,6 +116,7 @@ class BookBlueprint(BaseModel):
     characters: list[CharacterBlueprint]
     volumes: list[VolumeBlueprint]
     arcs: list[NarrativeArcSegment]
+    key_props: list[PropState] = Field(default_factory=list)
 
 
 class FrozenBlueprintManifest(BaseModel):
@@ -89,6 +127,26 @@ class FrozenBlueprintManifest(BaseModel):
     blueprint_path: str
 
 
+class VolumeArcFreeze(BaseModel):
+    book_id: str
+    volume_no: int = Field(ge=1)
+    freeze_id: str
+    arcs_sha256: str
+    arcs: list[NarrativeArcSegment]
+    calibrated_truth_windows: list[dict] = Field(default_factory=list)
+    frozen_at: str
+    base_blueprint_sha256: str | None = None
+    based_on_chapter: int | None = Field(default=None, ge=0)
+
+
+class ChronicleEntry(BaseModel):
+    volume_no: int
+    chapter_range: str
+    summary: str = Field(max_length=200)
+    resolved_truth_ids: list[str] = Field(default_factory=list)
+    archived_hook_ids: list[str] = Field(default_factory=list)
+
+
 class PacingObservation(BaseModel):
     chapter_no: int
     scene_count: int
@@ -96,6 +154,8 @@ class PacingObservation(BaseModel):
     two_person_loop_streak: int
     conflict_tags: list[str]
     pacing_guidance: list[str]
+    absent_core_chars: dict[str, int] = Field(default_factory=dict)
+    repeated_tactics: list[str] = Field(default_factory=list)
 
 
 class CharacterState(BaseModel):
@@ -117,6 +177,7 @@ class InformationGap(BaseModel):
     stakes: str
     status: Literal["active", "partially_exposed", "resolved"]
     introduced_chapter: int = Field(ge=0)
+    last_changed_chapter: int | None = Field(default=None, ge=0)
 
 
 class OpenHook(BaseModel):
@@ -126,6 +187,7 @@ class OpenHook(BaseModel):
     status: Literal["open", "paid_off", "expired"]
     introduced_chapter: int = Field(ge=0)
     due_by_chapter: int | None = None
+    last_changed_chapter: int | None = Field(default=None, ge=0)
 
 
 class StateDelta(BaseModel):
@@ -152,6 +214,10 @@ class StateLedger(BaseModel):
     )
     blueprint_sha256: str | None = None
     pacing_history: list[PacingObservation] = Field(default_factory=list)
+    archived_chronicle: list[ChronicleEntry] = Field(default_factory=list)
+    recent_tactics: list[str] = Field(default_factory=list)
+    tactics_history: dict[int, list[str]] = Field(default_factory=dict)
+    props: dict[str, PropState] = Field(default_factory=dict)
 
 
 class SceneCard(BaseModel):
@@ -175,8 +241,13 @@ class ChapterPlan(BaseModel):
     conflict_tags: list[str]
     scenes: list[SceneCard]
     planned_deltas: list[StateDelta]
-    ending_hook_type: str
+    ending_hook_type: str = Field(
+        description="连载悬念保留既有类型。卷末结算用 volume_closure，全书终局用 series_finale。"
+    )
     ending_hook_final_beat: str
+    chapter_mode: ChapterMode = "escalation"
+    mandatory_payoffs: list[str] = Field(default_factory=list)
+    tactics_used: list[str] = Field(default_factory=list)
 
 
 class SceneDraft(BaseModel):
@@ -221,8 +292,22 @@ class ChapterSkeleton(BaseModel):
     audit_issues: list[AuditIssue] = Field(default_factory=list)
 
 
+class CharacterPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["alive", "injured", "captured", "missing", "dead"] | None = None
+    location: str | None = None
+    current_goal: str | None = None
+    last_seen_chapter: int | None = Field(default=None, ge=0)
+    resources_add: list[str] = Field(default_factory=list)
+    resources_remove: list[str] = Field(default_factory=list)
+    relationships_upsert: dict[str, str] = Field(default_factory=dict)
+
+
 class LedgerPatch(BaseModel):
-    character_updates: dict[str, CharacterState] = Field(default_factory=dict)
+    character_updates: dict[str, CharacterPatch | CharacterState] = Field(
+        default_factory=dict
+    )
     new_characters: list[CharacterState] = Field(default_factory=list)
     info_gap_updates: dict[str, InformationGap] = Field(default_factory=dict)
     new_info_gaps: list[InformationGap] = Field(default_factory=list)
@@ -230,6 +315,8 @@ class LedgerPatch(BaseModel):
     new_hooks: list[OpenHook] = Field(default_factory=list)
     committed_deltas: list[StateDelta] = Field(default_factory=list)
     chapter_conflict_tags: list[str] = Field(default_factory=list)
+    chapter_tactics: list[str] = Field(default_factory=list)
+    prop_updates: list[PropPatch] = Field(default_factory=list)
 
 
 class ChapterArtifact(BaseModel):

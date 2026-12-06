@@ -10,6 +10,7 @@ from pathlib import Path
 from .context_assembler import ContextAssembler, SceneContext, extract_tail_prose
 from .llm_port import LLMClient, llm_trace_context, text_digest
 from .models import (
+    CLOSURE_MODES,
     AuditIssue,
     ChapterPlan,
     ChapterSkeleton,
@@ -99,9 +100,12 @@ def _render_scene(
         ],
         "inherited_consequence": plan.inherited_consequence,
         "core_conflict": plan.core_conflict,
+        "chapter_mode": plan.chapter_mode,
     }
     if context.blueprint_slice is not None:
         scene_input["frozen_blueprint"] = context.blueprint_slice
+    if context.prop_table:
+        scene_input.update(context.prop_table)
     if locked_scene is not None:
         scene_input["locked_physical_script"] = locked_scene.model_dump(mode="json")
     boundary = ""
@@ -118,6 +122,12 @@ def _render_scene(
         if context.scene_no == plan.scenes[-1].scene_no
         else ""
     )
+    if ending and plan.chapter_mode in CLOSURE_MODES:
+        ending = (
+            "\n\n## 收官余韵（ending_hook_final_beat）\n\n"
+            + plan.ending_hook_final_beat
+            + "\n写足本场承担的清算动作及其代价，止于结算后的余韵，禁止新增危机。"
+        )
     physical_anchor = (
         "\n\n## 【必须无缝承接的当前物理现场】\n\n"
         "以下前场尾段记载的已发生事实优先于本场场景卡预设。\n\n"

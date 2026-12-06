@@ -14,7 +14,7 @@ from .llm_port import (
     parse_json_strict,
     text_digest,
 )
-from .models import AuditIssue, ChapterPlan, StateLedger
+from .models import CLOSURE_MODES, AuditIssue, ChapterPlan, StateLedger
 from .prompts import DEFAULT_PROMPTS, render_prompt
 from .storage import StoryStore
 from .validator import ClicheScanner
@@ -82,6 +82,11 @@ class ProsePolisher:
         )
         if warnings and warnings not in user:
             user += warnings
+        if plan.chapter_mode in CLOSURE_MODES:
+            system += "\n本章收官。保留清算动作及其代价，结尾保留余韵，禁止增加新危机。"
+            user += "\n\n## 收官必兑现清单\n" + "\n".join(
+                f"- {payoff}" for payoff in plan.mandatory_payoffs
+            )
         stage = "prose_polishing"
         with llm_trace_context(self._store, book_id, plan.chapter_no) as trace:
             result = trace.complete(
@@ -119,7 +124,13 @@ class ContinuityAuditor:
         issues: list[AuditIssue] = []
         try:
             ledger_json = ledger.model_dump_json(
-                exclude={"blueprint_sha256", "pacing_history"}
+                exclude={
+                    "blueprint_sha256",
+                    "pacing_history",
+                    "archived_chronicle",
+                    "tactics_history",
+                    "props",
+                }
             )
             system, user = render_prompt(
                 self._prompts_dir,
@@ -130,7 +141,7 @@ class ContinuityAuditor:
                 schema=json.dumps(_AuditReport.model_json_schema(), ensure_ascii=False),
             )
             blueprint_slice = ContextAssembler(self._store).build_auditor_slice(
-                ledger, plan.chapter_no
+                ledger, plan.chapter_no, plan
             )
             if blueprint_slice is not None:
                 user += "\n\n## 冻结蓝图核查依据\n\n" + json.dumps(

@@ -508,7 +508,7 @@ def test_reasoning_model_omits_temperature_and_records_reason(
     assert "omits temperature" in caplog.text
     assert (
         stored_spans(store, "call")[0].evidence["temperature_status"]
-        == "omitted_reasoning_backend"
+        == "omitted_for_reasoning_model"
     )
     monkeypatch.delenv("NOVEL_FORGE_V2_DEFAULT_MODEL")
     adapter.complete("system", "user", temperature=0.3, stage="story_planning")

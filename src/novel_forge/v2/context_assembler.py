@@ -4,8 +4,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .blueprint import merge_volume_arc_freezes
 from .models import (
+    CLOSURE_MODES,
     BookBlueprint,
+    ChapterMode,
     ChapterPlan,
     CharacterState,
     InformationGap,
@@ -35,10 +38,34 @@ def frozen_blueprint_for_ledger(
         else store.get_latest_frozen_blueprint(ledger.book_id)
     )
     if record is not None:
-        return record[0]
+        blueprint, manifest = record
+        return merge_volume_arc_freezes(
+            blueprint,
+            store.get_volume_arc_freezes(ledger.book_id),
+            manifest.blueprint_sha256,
+        )
     if ledger.blueprint_sha256 is not None:
         raise LookupError(f"找不到账本绑定的冻结蓝图 {ledger.blueprint_sha256}。")
     return None
+
+
+def prop_ownership(ledger: StateLedger) -> dict[str, object]:
+    if not ledger.props:
+        return {}
+    return {
+        "【关键道具唯一归属表】": {
+            key: {
+                "name": prop.name,
+                **(
+                    {"holder_id": prop.holder_id}
+                    if prop.holder_id
+                    else {"location": prop.location}
+                ),
+                "condition": prop.condition,
+            }
+            for key, prop in sorted(ledger.props.items())
+        }
+    }
 
 
 def _unrevealed_truths(blueprint: BookBlueprint, chapter_no: int) -> list[StoryTruth]:
@@ -87,6 +114,9 @@ class PlanningContext:
     recent_delta_chapters: list[int]
     blueprint_slice: dict[str, object] | None = None
 
+    expected_chapter_mode: ChapterMode = "escalation"
+    expected_payoffs: tuple[str, ...] = ()
+
     @property
     def volume_arc_goal(self) -> str:
         if self.blueprint_slice is not None:
@@ -109,6 +139,7 @@ class SceneContext:
     next_scene_head: str
     style_anchor: str
     blueprint_slice: dict[str, object] | None = None
+    prop_table: dict[str, object] | None = None
 
 
 class ContextAssembler:
@@ -171,24 +202,61 @@ class ContextAssembler:
         gaps = self._active_info_gaps(ledger)
         blueprint = frozen_blueprint_for_ledger(self._store, ledger)
         blueprint_slice = None
+        mode: ChapterMode = "escalation"
+        payoffs: list[str] = []
         if blueprint is not None:
             forbidden = _unrevealed_truths(blueprint, chapter_no)
             gaps = self._visible_gaps(gaps, forbidden)
             active_ids = {char.char_id for char in active_characters}
+            volume = next(
+                (
+                    item
+                    for item in blueprint.volumes
+                    if item.chapter_start <= chapter_no <= item.chapter_end
+                ),
+                None,
+            )
+            arcs = arcs_for_chapter(blueprint, chapter_no)
+            mode = next(
+                (arc.chapter_mode for arc in arcs if arc.chapter_mode), "escalation"
+            )
+            if volume is not None and chapter_no == volume.chapter_end:
+                mode = (
+                    "finale"
+                    if chapter_no == max(v.chapter_end for v in blueprint.volumes)
+                    else "volume_climax"
+                )
+            payoffs = [payoff for arc in arcs for payoff in arc.mandatory_payoffs]
+            if mode in CLOSURE_MODES:
+                if volume is not None:
+                    payoffs.extend(volume.turning_points)
+                payoffs.extend(arc.goal for arc in arcs)
+            if mode == "finale":
+                resolved = {
+                    *(
+                        gap.gap_id
+                        for gap in ledger.info_gaps.values()
+                        if gap.status == "resolved"
+                    ),
+                    *(
+                        truth_id
+                        for entry in ledger.archived_chronicle
+                        for truth_id in entry.resolved_truth_ids
+                    ),
+                }
+                payoffs.extend(
+                    f"清算真相 {truth.truth_id}：{truth.truth}"
+                    for truth in blueprint.ground_truths
+                    if truth.truth_id not in resolved and truth not in forbidden
+                )
+                payoffs.extend(
+                    f"兑现价值冲突：{conflict.choice}，代价：{conflict.cost}，张力：{conflict.thematic_tension}"
+                    for conflict in blueprint.theme.value_conflicts
+                )
             blueprint_slice = {
                 "theme": blueprint.theme.model_dump(mode="json"),
-                "volume_goal": next(
-                    (
-                        volume.volume_goal
-                        for volume in blueprint.volumes
-                        if volume.chapter_start <= chapter_no <= volume.chapter_end
-                    ),
-                    None,
-                ),
-                "arcs": [
-                    arc.model_dump(mode="json")
-                    for arc in arcs_for_chapter(blueprint, chapter_no)
-                ],
+                "volume_goal": volume.volume_goal if volume is not None else None,
+                "arcs": [arc.model_dump(mode="json") for arc in arcs],
                 "reveal_allowed": [
                     truth.model_dump(mode="json")
                     for truth in blueprint.ground_truths
@@ -221,6 +289,10 @@ class ContextAssembler:
             recent_deltas=deltas,
             recent_delta_chapters=delta_chapters,
             blueprint_slice=blueprint_slice,
+            expected_chapter_mode=mode,
+            expected_payoffs=tuple(
+                dict.fromkeys(payoff.strip() for payoff in payoffs if payoff.strip())
+            ),
         )
 
     @staticmethod
@@ -236,20 +308,25 @@ class ContextAssembler:
         ]
 
     def build_auditor_slice(
-        self, ledger: StateLedger, chapter_no: int
+        self, ledger: StateLedger, chapter_no: int, plan: ChapterPlan | None = None
     ) -> dict[str, object] | None:
+        constraints = prop_ownership(ledger)
         blueprint = frozen_blueprint_for_ledger(self._store, ledger)
-        if blueprint is None:
-            return None
-        return {
-            "world_rules": [
-                rule.model_dump(mode="json") for rule in blueprint.world_rules
-            ],
-            "early_leak_forbidden": [
-                truth.model_dump(mode="json")
-                for truth in _unrevealed_truths(blueprint, chapter_no)
-            ],
-        }
+        if blueprint is not None:
+            constraints.update(
+                {
+                    "world_rules": [
+                        rule.model_dump(mode="json") for rule in blueprint.world_rules
+                    ],
+                    "early_leak_forbidden": [
+                        truth.model_dump(mode="json")
+                        for truth in _unrevealed_truths(blueprint, chapter_no)
+                    ],
+                }
+            )
+        if plan is not None and plan.chapter_mode in CLOSURE_MODES:
+            constraints["收官必兑现清单"] = plan.mandatory_payoffs
+        return constraints or None
 
     def build_scene_context(
         self,
@@ -309,4 +386,5 @@ class ContextAssembler:
             next_scene_head=next_scene_head,
             style_anchor=self._style_anchor_path.read_text(encoding="utf-8-sig"),
             blueprint_slice=blueprint_slice,
+            prop_table=prop_ownership(ledger) or None,
         )

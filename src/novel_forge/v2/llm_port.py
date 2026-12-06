@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypeVar
+from urllib.error import HTTPError
 from urllib.request import Request
 from uuid import uuid4
 
@@ -271,8 +272,9 @@ class _RequestBinder(Protocol):
 
 
 class ProviderCompletionError(RuntimeError):
-    def __init__(self, outcome: str) -> None:
+    def __init__(self, outcome: str, *, retriable: bool = True) -> None:
         self.outcome = outcome
+        self.retriable = retriable
         super().__init__(f"Provider completion did not yield usable text ({outcome})")
 
 
@@ -285,6 +287,7 @@ _LOGGER = logging.getLogger(__name__)
 BLUEPRINT_STAGES = frozenset(
     {"blueprint_theme_world", "blueprint_outline_cast", "blueprint_arcs"}
 )
+_BLUEPRINT_MODEL_STAGES = BLUEPRINT_STAGES | {"blueprint_roll_volume"}
 _SKELETON_STAGES = frozenset({"chapter_skeleton", "skeleton_revision"})
 _STAGE_MODELS = {
     "story_planning": "NOVEL_FORGE_V2_PLANNER_MODEL",
@@ -303,7 +306,8 @@ def provider_for_stage(stage: str) -> str:
     general = os.environ.get("NOVEL_FORGE_MODEL_PROVIDER", "").strip().lower()
     return (
         (planning or general)
-        if stage == "story_planning" or stage in BLUEPRINT_STAGES | _SKELETON_STAGES
+        if stage == "story_planning"
+        or stage in _BLUEPRINT_MODEL_STAGES | _SKELETON_STAGES
         else (general or planning)
     )
 
@@ -312,11 +316,14 @@ def _model_override(stage: str) -> str:
     legacy = ("NOVEL_FORGE_PLANNING_MODEL", "NOVEL_FORGE_DRAFT_MODEL")
     if stage in _SKELETON_STAGES:
         specific = ("NOVEL_FORGE_V2_SKELETON_MODEL", "NOVEL_FORGE_V2_PLANNER_MODEL")
-    elif stage in BLUEPRINT_STAGES:
+    elif stage in _BLUEPRINT_MODEL_STAGES:
         specific = ("NOVEL_FORGE_V2_BLUEPRINT_MODEL", "NOVEL_FORGE_V2_PLANNER_MODEL")
     else:
         specific = (_STAGE_MODELS.get(stage, ""),)
-    if stage != "story_planning" and stage not in BLUEPRINT_STAGES | _SKELETON_STAGES:
+    if (
+        stage != "story_planning"
+        and stage not in _BLUEPRINT_MODEL_STAGES | _SKELETON_STAGES
+    ):
         legacy = tuple(reversed(legacy))
     keys = (*specific, "NOVEL_FORGE_V2_DEFAULT_MODEL", *legacy)
     return next(
@@ -330,6 +337,39 @@ def _temperature_supported(provider: str, model: str) -> bool:
         provider != "codex-cli"
         and not name.startswith(("deepseek-reasoner", "gpt-5"))
         and not re.match(r"^o[134](?:-|$)", name)
+    )
+
+
+def _unsupported_temperature(error: Exception) -> bool:
+    body = getattr(error, "body", None)
+    if isinstance(error, HTTPError):
+        if error.code not in {400, 422}:
+            return False
+        try:
+            body = json.loads(error.read(65_536))
+        except (ValueError, OSError):
+            return False
+    elif getattr(error, "status_code", None) not in {400, 422}:
+        return False
+    if not isinstance(body, Mapping):
+        return False
+    details = body.get("error", body)
+    if not isinstance(details, Mapping):
+        return False
+    message = str(details.get("message", "")).casefold()
+    if details.get("param") == "temperature" and details.get("code") in (
+        "unsupported_parameter",
+        "unsupported_value",
+    ):
+        return True
+    return "temperature" in message and any(
+        phrase in message
+        for phrase in (
+            "not supported",
+            "does not support",
+            "unsupported",
+            "only the default",
+        )
     )
 
 
@@ -496,7 +536,7 @@ class ExistingProviderLLMAdapter:
             "temperature_applied": temperature_applied,
             "temperature_status": "forwarded"
             if temperature_applied
-            else "omitted_reasoning_backend",
+            else "omitted_for_reasoning_model",
             "transport": "v2_local_chat_completion",
             "payload_sha256": text_digest(
                 json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -518,7 +558,53 @@ class ExistingProviderLLMAdapter:
         started = perf_counter()
         try:
             evidence["request_sent"] = None
-            data = self._send_local(payload)
+            try:
+                data = self._send_local(payload)
+            except Exception as error:
+                if "temperature" not in payload or not _unsupported_temperature(error):
+                    raise
+                evidence["request_sent"] = True
+                trace.store.record_llm_trace(
+                    trace.book_id,
+                    trace.chapter_no,
+                    trace_id=trace.trace_id,
+                    span_id="temperature_rejected",
+                    stage=stage or "completion",
+                    provider=self.provider,
+                    model=model,
+                    evidence={
+                        **trace.metadata,
+                        **evidence,
+                        "outcome": "unsupported_temperature",
+                    },
+                )
+                del payload["temperature"]
+                evidence.update(
+                    {
+                        "temperature_applied": False,
+                        "temperature_status": "omitted_for_reasoning_model",
+                        "payload_sha256": text_digest(
+                            json.dumps(payload, ensure_ascii=False, sort_keys=True)
+                        ),
+                    }
+                )
+                trace.store.record_llm_trace(
+                    trace.book_id,
+                    trace.chapter_no,
+                    trace_id=trace.trace_id,
+                    span_id="retry_intent",
+                    stage=stage or "completion",
+                    provider=self.provider,
+                    model=model,
+                    evidence={
+                        **trace.metadata,
+                        **evidence,
+                        "request_sent": None,
+                        "status": "prepared",
+                    },
+                )
+                evidence["request_sent"] = None
+                data = self._send_local(payload)
             evidence.update(
                 {"request_sent": True, "provider_request_id": data.get("id")}
             )
@@ -605,7 +691,12 @@ class ExistingProviderLLMAdapter:
                     "The admitted request does not match the configured V2 stage model"
                 )
             if self.provider in {"codex-cli", "openai", "deepseek"}:
-                evidence["temperature_status"] = "unavailable_in_admitted_transport"
+                evidence["temperature_status"] = (
+                    "omitted_for_reasoning_model"
+                    if self.provider != "codex-cli"
+                    and not _temperature_supported(self.provider, request.model)
+                    else "unavailable_in_admitted_transport"
+                )
                 _LOGGER.warning(
                     "Admitted Provider transport %s does not expose V2 temperature",
                     self.provider,
@@ -652,8 +743,13 @@ class ExistingProviderLLMAdapter:
             if isinstance(cost, dict):
                 evidence["cost"] = cost
             if result.outcome != "success":
-                raise ProviderCompletionError(result.outcome)
-            text = data.get("raw_output_text")
+                raise ProviderCompletionError(
+                    result.outcome, retriable=result.request_sent is not None
+                )
+            message = data.get("message")
+            text = message.get("content") if isinstance(message, Mapping) else None
+            if not isinstance(text, str):
+                text = data.get("raw_output_text")
             if not isinstance(text, str):
                 output = data.get("result")
                 if not isinstance(output, dict):

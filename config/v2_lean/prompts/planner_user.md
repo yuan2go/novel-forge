@@ -4,6 +4,11 @@
 
 $volume_arc_goal
 
+## 叙事模式与必兑现事项
+
+expected_chapter_mode: $expected_chapter_mode
+expected_payoffs: $expected_payoffs
+
 ## 活跃账本
 
 $ledger_json

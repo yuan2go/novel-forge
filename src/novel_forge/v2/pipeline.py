@@ -232,9 +232,21 @@ class ChapterPipeline:
         if plan.chapter_no != chapter_no:
             raise ValueError(f"规划章节号必须为 {chapter_no}。")
         # COMPATIBILITY: A stored legacy plan can complete under the gate that admitted it.
+        expected_mode, expected_payoffs = None, ()
+        if plan != saved:
+            assembled = self._assembler(book_id).build_planning_context(
+                book_id, chapter_no
+            )
+            if assembled.blueprint_slice is not None:
+                expected_mode, expected_payoffs = (
+                    assembled.expected_chapter_mode,
+                    assembled.expected_payoffs,
+                )
         result = self._validator.validate_plan(
             plan,
             ledger,
+            expected_mode,
+            expected_payoffs=expected_payoffs,
             enforce_scene_coverage=ledger.blueprint_sha256 is not None or plan != saved,
         )
         if not result.passed:

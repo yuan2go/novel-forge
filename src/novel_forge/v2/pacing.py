@@ -11,6 +11,10 @@ from .models import (
 )
 
 
+def tactic_key(label: str) -> str:
+    return "".join(label.casefold().split()).strip("，。！？、；,.!?;「」")
+
+
 def arcs_for_chapter(
     blueprint: BookBlueprint, chapter_no: int
 ) -> list[NarrativeArcSegment]:
@@ -38,7 +42,11 @@ class PacingObserver:
         self._blueprint = blueprint
 
     def observe_chapter(
-        self, chapter_no: int, plan: ChapterPlan, ledger_after: StateLedger
+        self,
+        chapter_no: int,
+        plan: ChapterPlan,
+        ledger_after: StateLedger,
+        blueprint: BookBlueprint | None = None,
     ) -> PacingObservation:
         if chapter_no != plan.chapter_no or chapter_no != ledger_after.current_chapter:
             raise ValueError("节奏观测须对应刚入账的同一章。")
@@ -79,10 +87,41 @@ class PacingObserver:
                 f"最近 3 章均为 {scene_counts[0]} 场，下章建议调整场景密度或长短比例。"
             )
 
-        if self._blueprint is not None:
-            for arc_id, emotion in arc_emotions(
-                self._blueprint, chapter_no + 1
-            ).items():
+        current_tactics = ledger_after.tactics_history.get(
+            chapter_no, plan.tactics_used
+        )
+        prior_tactics = {
+            tactic_key(tag)
+            for number in (chapter_no - 2, chapter_no - 1)
+            for tag in ledger_after.tactics_history.get(number, [])
+        }
+        if not ledger_after.tactics_history:
+            prior_tactics = {tactic_key(tag) for tag in ledger_after.recent_tactics}
+        repeated_tactics = list(
+            dict.fromkeys(
+                tag for tag in current_tactics if tactic_key(tag) in prior_tactics
+            )
+        )
+        if repeated_tactics:
+            guidance.append(
+                f"近 3 章重复使用破局手法 {'、'.join(repeated_tactics)}，下章须换招。"
+            )
+
+        absent_core_chars = {}
+        blueprint = blueprint if blueprint is not None else self._blueprint
+        if blueprint is not None:
+            for core in blueprint.characters:
+                state = ledger_after.characters.get(core.char_id)
+                if state is None or state.status == "dead" or core.char_id in cast:
+                    continue
+                absence = chapter_no - state.last_seen_chapter
+                if absence >= 3:
+                    absent_core_chars[core.char_id] = absence
+                    guidance.append(
+                        f"核心角色{core.name}（{core.char_id}）已连续缺席 {absence} 章，"
+                        "下章须安排其正面出场或直接施压，禁止只靠无名跑腿传话。"
+                    )
+            for arc_id, emotion in arc_emotions(blueprint, chapter_no + 1).items():
                 guidance.append(f"下章弧段 {arc_id} 的建议情绪位点为「{emotion}」。")
         return PacingObservation(
             chapter_no=chapter_no,
@@ -91,4 +130,6 @@ class PacingObserver:
             two_person_loop_streak=streak,
             conflict_tags=tags,
             pacing_guidance=guidance,
+            absent_core_chars=absent_core_chars,
+            repeated_tactics=repeated_tactics,
         )

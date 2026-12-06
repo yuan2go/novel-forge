@@ -6,12 +6,33 @@ from typing import NamedTuple
 
 from pydantic import BaseModel
 
-from .models import BookBlueprint, ChapterPlan, StateLedger
+from .models import (
+    CLOSURE_HOOKS,
+    CLOSURE_MODES,
+    BookBlueprint,
+    ChapterMode,
+    ChapterPlan,
+    NarrativeArcSegment,
+    StateLedger,
+    VolumeBlueprint,
+)
+from .pacing import tactic_key
 
 
 class ValidationResult(BaseModel):
     passed: bool
     errors: list[str]
+
+
+def arcs_cover_volume(arcs: list[NarrativeArcSegment], volume: VolumeBlueprint) -> bool:
+    cursor = volume.chapter_start
+    for arc in sorted(arcs, key=lambda arc: arc.chapter_start):
+        if arc.volume_no != volume.volume_no:
+            continue
+        if arc.chapter_start > cursor:
+            return False
+        cursor = max(cursor, arc.chapter_end + 1)
+    return cursor > volume.chapter_end
 
 
 class BlueprintValidator:
@@ -21,6 +42,7 @@ class BlueprintValidator:
         *,
         check_truth_bounds: bool = True,
         require_earlier_arcs: bool = False,
+        require_first_volume_coverage: bool = True,
     ) -> ValidationResult:
         errors: list[str] = []
         theme = blueprint.theme
@@ -88,6 +110,7 @@ class BlueprintValidator:
             ("ground_truths", "truth_id"),
             ("characters", "char_id"),
             ("arcs", "arc_id"),
+            ("key_props", "prop_id"),
         ):
             seen: set[str] = set()
             for index, item in enumerate(getattr(blueprint, collection)):
@@ -97,6 +120,20 @@ class BlueprintValidator:
                         f"{collection}[{index}].{identity}：标识须非空且唯一。"
                     )
                 seen.add(value)
+
+        first_volume = next(
+            (volume for volume in blueprint.volumes if volume.volume_no == 1), None
+        )
+        if (
+            require_first_volume_coverage
+            and first_volume is not None
+            and not arcs_cover_volume(blueprint.arcs, first_volume)
+        ):
+            errors.append("arcs：叙事弧须至少覆盖第 1 卷的完整章域。")
+        cast_ids = {character.char_id for character in blueprint.characters}
+        for index, prop in enumerate(blueprint.key_props):
+            if prop.holder_id and prop.holder_id not in cast_ids:
+                errors.append(f"key_props[{index}].holder_id：须引用已有角色。")
 
         arc_order = {
             arc.arc_id: (arc.chapter_start, index)
@@ -143,9 +180,44 @@ class BlueprintValidator:
 class PreFlightValidator:
     @staticmethod
     def validate_plan(
-        plan: ChapterPlan, ledger: StateLedger, *, enforce_scene_coverage: bool = True
+        plan: ChapterPlan,
+        ledger: StateLedger,
+        expected_mode: ChapterMode | None = None,
+        *,
+        expected_payoffs: tuple[str, ...] = (),
+        enforce_scene_coverage: bool = True,
     ) -> ValidationResult:
         errors: list[str] = []
+        if expected_mode is not None and plan.chapter_mode != expected_mode:
+            errors.append(f"chapter_mode：必须采用本章的 {expected_mode} 模式。")
+        if (expected_mode or plan.chapter_mode) in CLOSURE_MODES:
+            payoffs = {
+                payoff.strip() for payoff in plan.mandatory_payoffs if payoff.strip()
+            }
+            if len(payoffs) < 2:
+                errors.append("mandatory_payoffs：收官章节至少需要两项不同的清算事项。")
+            missing = [payoff for payoff in expected_payoffs if payoff not in payoffs]
+            if missing:
+                errors.append(f"mandatory_payoffs：漏列冻结蓝图的收官事项 {missing}。")
+            if plan.ending_hook_type not in CLOSURE_HOOKS:
+                errors.append(
+                    "ending_hook_type：收官须使用 volume_closure 或 series_finale。"
+                )
+
+        current_tactics = {tactic_key(tag) for tag in plan.tactics_used} - {""}
+        last_tactics = (
+            ledger.tactics_history.get(ledger.current_chapter, [])
+            if (ledger.tactics_history)
+            else ledger.recent_tactics
+        )
+        previous_tactics = {tactic_key(tag) for tag in last_tactics} - {""}
+        shared = current_tactics & previous_tactics
+        union = current_tactics | previous_tactics
+        if union and (similarity := len(shared) / len(union)) >= 0.7:
+            errors.append(
+                f"tactics_used：与上一章手法的 Jaccard 相似度为 {similarity:.2f}，"
+                f"达到 0.70 上限。请更换 {sorted(shared)}。"
+            )
         scene_count = len(plan.scenes)
         if not 3 <= scene_count <= 4:
             errors.append(f"scenes：需要 3 到 4 个场景，当前有 {scene_count} 个。")

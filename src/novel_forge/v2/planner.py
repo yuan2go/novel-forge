@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError
 
-from .context_assembler import ContextAssembler, PlanningContext
+from .context_assembler import ContextAssembler, PlanningContext, prop_ownership
 from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
 from .models import ChapterPlan
 from .storage import StoryStore
@@ -54,6 +54,8 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
         "active_info_gaps": _model_list(context.active_info_gaps),
         "open_hooks": _model_list(context.open_hooks),
         "recent_conflict_tags": context.ledger.recent_conflict_tags,
+        "recent_tactics": context.ledger.recent_tactics,
+        **prop_ownership(context.ledger),
     }
     if context.blueprint_slice is not None:
         ledger["frozen_blueprint"] = context.blueprint_slice
@@ -61,6 +63,8 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
             "\n\n冻结蓝图划定本章可披露的真相。early_leak_forbidden 内的底牌不得写入"
             "任何下游规划字段，包括对白、场景卡、状态变化或悬念。节奏观测仅供排章参考。"
         )
+    elif context.ledger.pacing_history:
+        ledger["pacing_guidance"] = context.ledger.pacing_history[-1].pacing_guidance
     return Template(template).substitute(
         chapter_no=context.chapter_no,
         volume_arc_goal=context.volume_arc_goal,
@@ -70,6 +74,8 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
             _model_list(context.recent_deltas), ensure_ascii=False, indent=2
         ),
         chapter_plan_schema=schema,
+        expected_chapter_mode=context.expected_chapter_mode,
+        expected_payoffs=json.dumps(context.expected_payoffs, ensure_ascii=False),
     )
 
 
@@ -112,7 +118,19 @@ class ConflictPlanner:
             plan = parse_json_strict(text, ChapterPlan)
         except (ValueError, RecursionError) as error:
             return None, PlanningAttemptFailure(attempt, "json", _json_errors(error))
-        result = self._validator.validate_plan(plan, context.ledger)
+        expected_mode = (
+            context.expected_chapter_mode
+            if context.blueprint_slice is not None
+            else None
+        )
+        if expected_mode is not None and "chapter_mode" not in plan.model_fields_set:
+            plan = plan.model_copy(update={"chapter_mode": expected_mode})
+        result = self._validator.validate_plan(
+            plan,
+            context.ledger,
+            expected_mode,
+            expected_payoffs=context.expected_payoffs,
+        )
         issues = list(result.errors)
         if plan.chapter_no != context.chapter_no:
             issues.append(

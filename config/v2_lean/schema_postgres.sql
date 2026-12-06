@@ -74,6 +74,17 @@ CREATE TABLE IF NOT EXISTS "novel_forge_v2".book_blueprints (
     PRIMARY KEY (book_id, freeze_id)
 );
 
+CREATE TABLE IF NOT EXISTS "novel_forge_v2".volume_arc_freezes (
+    book_id TEXT NOT NULL,
+    volume_no INT NOT NULL CHECK (volume_no > 0),
+    freeze_id TEXT NOT NULL,
+    arcs_sha256 TEXT NOT NULL,
+    arcs_json JSONB NOT NULL CHECK (jsonb_typeof(arcs_json) = 'array'),
+    manifest_json JSONB NOT NULL CHECK (jsonb_typeof(manifest_json) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, volume_no, freeze_id)
+);
+
 ALTER TABLE "novel_forge_v2".ledger_snapshots
     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE "novel_forge_v2".chapter_plans

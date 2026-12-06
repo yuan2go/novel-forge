@@ -62,6 +62,10 @@ def make_parser() -> argparse.ArgumentParser:
     freeze = blueprint.add_parser("freeze")
     freeze.add_argument("book_id")
     freeze.add_argument("--freeze-id")
+    rolling = blueprint.add_parser("roll-volume")
+    rolling.add_argument("book_id")
+    rolling.add_argument("--volume", required=True, type=int)
+    rolling.add_argument("--freeze-id")
     for name in ("plan", "skeleton", "draft", "patch-scene", "finalize", "run"):
         command = commands.add_parser(name)
         command.add_argument("book_id")
@@ -328,6 +332,21 @@ def main(
                     )
                 print(f"{book_id} 已初始化第 0 章。")
             case "blueprint":
+                if args.blueprint_command == "roll-volume":
+                    builder = BlueprintBuilder(
+                        llm or _StageProviderClient(store),
+                        BlueprintValidator(),
+                        args.config_dir / "prompts",
+                        workspace,
+                        store=store,
+                    )
+                    freeze = builder.roll_volume_arcs(
+                        book_id, args.volume, args.freeze_id
+                    )
+                    print(
+                        f"{book_id} 第 {freeze.volume_no} 卷 {freeze.freeze_id} {freeze.arcs_sha256}"
+                    )
+                    return 0
                 directory = blueprint_directory(workspace, book_id)
                 title_path = directory / "title.txt"
                 if title_path.resolve() != title_path:

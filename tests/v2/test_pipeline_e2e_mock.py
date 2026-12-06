@@ -439,7 +439,9 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         pipeline.finalize(BOOK, 2)
     drafts = pipeline.draft(BOOK, 2, reread=False, from_scene_no=3)
     assert drafts[1] == draft and not drafts[2].stale
-    assert pipeline.finalize(BOOK, 2).info_gaps[gap.gap_id] == partial
+    assert pipeline.finalize(BOOK, 2).info_gaps[gap.gap_id] == partial.model_copy(
+        update={"last_changed_chapter": 2}
+    )
 
     def no_pause(prompt):
         pytest.fail(f"--auto paused: {prompt}")
@@ -453,7 +455,9 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         )
         == 0
     )
-    assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved
+    assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved.model_copy(
+        update={"last_changed_chapter": 3}
+    )
     count = len(fake.calls)
     assert pipeline.finalize(BOOK, 3).current_chapter == 3
     assert len(fake.calls) == count
@@ -523,7 +527,9 @@ def test_three_chapters_manual_edit_patch_information_gap_export_and_rollback(
         )
         == 0
     )
-    assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved
+    assert store.get_ledger(BOOK, 3).info_gaps[gap.gap_id] == resolved.model_copy(
+        update={"last_changed_chapter": 3}
+    )
     assert [item.version for item in store.get_scene_drafts(BOOK, 2)] == [1, 1, 1]
     (next_plan,) = [call for call in replay.calls if call[-1] == "story_planning"][1:]
     assert revised_second in next_plan[1] and "锁眼留着盐霜。" not in next_plan[1]

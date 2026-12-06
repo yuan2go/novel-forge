@@ -81,7 +81,9 @@ class SkeletonBuilder:
         plan = self._plan(book_id, chapter_no)
         previous = self._store.get_latest_skeleton(book_id, chapter_no)
         context = self._assembler.build_planning_context(book_id, chapter_no)
-        constraints = self._assembler.build_auditor_slice(context.ledger, chapter_no)
+        constraints = self._assembler.build_auditor_slice(
+            context.ledger, chapter_no, plan
+        )
         schema = json.dumps(ChapterSkeleton.model_json_schema(), ensure_ascii=False)
         system, user = render_prompt(
             self._prompts_dir,
@@ -205,7 +207,7 @@ class SkeletonBuilder:
                         ensure_ascii=False,
                     ),
                     constraints=json.dumps(
-                        self._assembler.build_auditor_slice(ledger, chapter_no),
+                        self._assembler.build_auditor_slice(ledger, chapter_no, plan),
                         ensure_ascii=False,
                     ),
                     schema=schema,

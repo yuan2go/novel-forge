@@ -442,9 +442,19 @@ def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
     book = blueprint.book_id
     store = InMemoryStoryStore(tmp_path / "workspace")
     initialize(store, tmp_path, blueprint)
+    closing_plan = plan_for(3).model_copy(
+        update={
+            "chapter_mode": "volume_climax",
+            "ending_hook_type": "volume_closure",
+            "mandatory_payoffs": [
+                *blueprint.volumes[0].turning_points,
+                blueprint.arcs[0].goal,
+            ],
+        }
+    )
     fake = FakeLLMClient(
         responses_by_stage={
-            "story_planning": plan_for(3).model_dump_json(),
+            "story_planning": closing_plan.model_dump_json(),
             "continuity_audit": ['{"issues":[]}', '{"issues":[]}'],
             "prose_polishing": ["第一章定稿。", "第二章定稿。"],
             "delta_extraction": [LedgerPatch().model_dump_json()] * 2,

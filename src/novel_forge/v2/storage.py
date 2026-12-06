@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING, ContextManager, Protocol
 
 from pydantic import BaseModel, JsonValue
 
-from .blueprint import validate_freeze_binding
+from .blueprint import (
+    blueprint_payload,
+    validate_freeze_binding,
+    validate_volume_arc_freeze,
+)
 from .models import (
     AuditIssue,
     AuditRepair,
@@ -30,6 +34,7 @@ from .models import (
     SceneDraft,
     StateDelta,
     StateLedger,
+    VolumeArcFreeze,
 )
 
 if TYPE_CHECKING:
@@ -63,6 +68,10 @@ class StoryStore(Protocol):
     def get_latest_frozen_blueprint(
         self, book_id: str, *, blueprint_sha256: str | None = None
     ) -> tuple[BookBlueprint, FrozenBlueprintManifest] | None: ...
+    def save_volume_arc_freeze(
+        self, freeze: VolumeArcFreeze, *, expected_ledger: StateLedger | None = None
+    ) -> None: ...
+    def get_volume_arc_freezes(self, book_id: str) -> list[VolumeArcFreeze]: ...
     def save_ledger_snapshot(self, ledger: StateLedger) -> None: ...
     def append_pacing_observation(
         self, ledger: StateLedger, observation: PacingObservation
@@ -257,6 +266,17 @@ CREATE TABLE IF NOT EXISTS {schema}.book_blueprints (
     manifest_json JSONB NOT NULL CHECK (jsonb_typeof(manifest_json) = 'object'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (book_id, freeze_id)
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.volume_arc_freezes (
+    book_id TEXT NOT NULL,
+    volume_no INT NOT NULL CHECK (volume_no > 0),
+    freeze_id TEXT NOT NULL,
+    arcs_sha256 TEXT NOT NULL,
+    arcs_json JSONB NOT NULL CHECK (jsonb_typeof(arcs_json) = 'array'),
+    manifest_json JSONB NOT NULL CHECK (jsonb_typeof(manifest_json) = 'object'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, volume_no, freeze_id)
 );
 
 ALTER TABLE {schema}.ledger_snapshots
@@ -616,6 +636,7 @@ class _BookHistory:
     blueprints: dict[str, tuple[BookBlueprint, FrozenBlueprintManifest]] = field(
         default_factory=dict
     )
+    volume_freezes: dict[tuple[int, str], VolumeArcFreeze] = field(default_factory=dict)
     ledgers: dict[int, StateLedger] = field(default_factory=dict)
     skeletons: dict[int, list[ChapterSkeleton]] = field(default_factory=dict)
     plans: dict[int, list[_PlanRevision]] = field(default_factory=dict)
@@ -664,6 +685,35 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                 default=None,
             )
             return deepcopy(record)
+
+    def save_volume_arc_freeze(
+        self, freeze: VolumeArcFreeze, *, expected_ledger: StateLedger | None = None
+    ) -> None:
+        freeze = freeze.model_copy(deep=True)
+        validate_volume_arc_freeze(freeze)
+        self._book_directory(freeze.book_id)
+        with self._lock:
+            if (
+                expected_ledger is not None
+                and self.get_ledger(freeze.book_id) != expected_ledger
+            ):
+                raise ValueError("入账前沿已变，须基于最新账本重滚卷纲。")
+            history = self._books.setdefault(freeze.book_id, _BookHistory())
+            key = freeze.volume_no, freeze.freeze_id
+            if history.volume_freezes.setdefault(key, freeze) != freeze:
+                raise ValueError(f"Volume arc freeze {freeze.freeze_id!r} is immutable")
+
+    def get_volume_arc_freezes(self, book_id: str) -> list[VolumeArcFreeze]:
+        with self._lock:
+            history = self._books.get(book_id)
+            if history is None:
+                return []
+            return deepcopy(
+                sorted(
+                    history.volume_freezes.values(),
+                    key=lambda item: (item.volume_no, item.frozen_at, item.freeze_id),
+                )
+            )
 
     def append_pacing_observation(
         self, ledger: StateLedger, observation: PacingObservation
@@ -1004,6 +1054,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             if history:
                 self._books[book_id] = _BookHistory(
                     blueprints=history.blueprints,
+                    volume_freezes=history.volume_freezes,
                     skeletons={
                         key: value
                         for key, value in history.skeletons.items()
@@ -1152,7 +1203,10 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         validate_freeze_binding(blueprint, manifest)
         self._book_directory(manifest.book_id)
         key = manifest.book_id, manifest.freeze_id
-        values = blueprint.model_dump(mode="json"), manifest.model_dump(mode="json")
+        values = (
+            blueprint_payload(blueprint, manifest.blueprint_sha256),
+            manifest.model_dump(mode="json"),
+        )
         with self._book_connection(manifest.book_id) as db, db.transaction():
             write = self._execute(
                 db,
@@ -1210,7 +1264,77 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                 "Stored blueprint freeze identity does not match its manifest"
             )
         validate_freeze_binding(blueprint, manifest)
+        if blueprint_payload(blueprint, digest) != blueprint_json:
+            raise ValueError(
+                "Stored blueprint payload does not match its frozen representation"
+            )
         return blueprint, manifest
+
+    def save_volume_arc_freeze(
+        self, freeze: VolumeArcFreeze, *, expected_ledger: StateLedger | None = None
+    ) -> None:
+        freeze = freeze.model_copy(deep=True)
+        validate_volume_arc_freeze(freeze)
+        self._book_directory(freeze.book_id)
+        key = freeze.book_id, freeze.volume_no, freeze.freeze_id
+        manifest = freeze.model_dump(mode="json", exclude={"arcs"})
+        arcs = [arc.model_dump(mode="json") for arc in freeze.arcs]
+        with self._book_connection(freeze.book_id) as db, db.transaction():
+            if (
+                expected_ledger is not None
+                and self._read_ledger(db, freeze.book_id, None) != expected_ledger
+            ):
+                raise ValueError("入账前沿已变，须基于最新账本重滚卷纲。")
+            write = self._execute(
+                db,
+                """
+                INSERT INTO {schema}.volume_arc_freezes
+                    (book_id, volume_no, freeze_id, arcs_sha256, arcs_json, manifest_json)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (book_id, volume_no, freeze_id) DO NOTHING
+                """,
+                (*key, freeze.arcs_sha256, self._jsonb(arcs), self._jsonb(manifest)),
+            )
+            if write.rowcount == 0:
+                existing = self._execute(
+                    db,
+                    """
+                    SELECT arcs_sha256, arcs_json, manifest_json FROM {schema}.volume_arc_freezes
+                    WHERE book_id = %s AND volume_no = %s AND freeze_id = %s
+                    """,
+                    key,
+                ).fetchone()
+                if existing != (freeze.arcs_sha256, arcs, manifest):
+                    raise ValueError(
+                        f"Volume arc freeze {freeze.freeze_id!r} is immutable"
+                    )
+
+    def get_volume_arc_freezes(self, book_id: str) -> list[VolumeArcFreeze]:
+        with self._connection() as db:
+            rows = self._execute(
+                db,
+                """
+                SELECT volume_no, freeze_id, arcs_sha256, arcs_json, manifest_json
+                FROM {schema}.volume_arc_freezes WHERE book_id = %s
+                ORDER BY volume_no, manifest_json->>'frozen_at' COLLATE "C", freeze_id COLLATE "C"
+                """,
+                (book_id,),
+            ).fetchall()
+        freezes = []
+        for volume_no, freeze_id, digest, arcs, manifest in rows:
+            freeze = VolumeArcFreeze.model_validate({**manifest, "arcs": arcs})
+            if (
+                freeze.book_id,
+                freeze.volume_no,
+                freeze.freeze_id,
+                freeze.arcs_sha256,
+            ) != (book_id, volume_no, freeze_id, digest):
+                raise ValueError(
+                    "Stored volume arc freeze identity does not match its manifest"
+                )
+            validate_volume_arc_freeze(freeze)
+            freezes.append(freeze)
+        return freezes
 
     def append_pacing_observation(
         self, ledger: StateLedger, observation: PacingObservation
