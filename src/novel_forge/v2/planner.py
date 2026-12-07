@@ -89,9 +89,13 @@ def _json_errors(error: ValueError | RecursionError) -> tuple[str, ...]:
     return (f"JSON：{error}",)
 
 
-def _retry_prompt(user: str, failure: PlanningAttemptFailure) -> str:
-    issues = "\n".join(f"- {issue}" for issue in failure.issues)
-    return f"{user}\n\n## 上次规划未通过校验\n\n{issues}\n\n请修正以上问题，重新输出完整的合法 JSON。\n"
+def _retry_prompt(user: str, failures: Sequence[PlanningAttemptFailure]) -> str:
+    issues = dict.fromkeys(issue for failure in failures for issue in failure.issues)
+    checklist = "\n".join(f"- {issue}" for issue in issues)
+    return (
+        f"{user}\n\n## 历次规划未通过的校验\n\n{checklist}"
+        "\n\n请同时满足上述要求，保留已经修正的部分，并重新输出完整的合法 JSON。\n"
+    )
 
 
 class ConflictPlanner:
@@ -164,11 +168,11 @@ class ConflictPlanner:
             ChapterPlan.model_json_schema(), ensure_ascii=False, indent=2
         )
         base_user = _render_user(template, context, schema)
-        user = base_user
         failures: list[PlanningAttemptFailure] = []
         workspace_dir = self._store.workspace_dir
 
         for attempt in range(1, max_retries + 2):
+            user = _retry_prompt(base_user, failures) if failures else base_user
             with llm_trace_context(
                 self._store,
                 book_id,
@@ -211,7 +215,6 @@ class ConflictPlanner:
                         },
                     )
                     failures.append(failure)
-                    user = _retry_prompt(base_user, failure)
                 else:
                     assert plan is not None
                     version = self._store.save_plan(book_id, plan)

@@ -292,18 +292,25 @@ def test_preflight_retries_with_precise_error_and_fenced_output_is_traced(store)
     assert gates[1].evidence["plan_version"] == 1
 
 
-def test_preflight_rejects_reworded_replay_using_committed_prose_and_replans(store):
+def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(store):
     previous = save_ledger(store, 0)
     source_quote = "他把欠粮的数写上石栏，没写管事的姓名"
     prose = f"{source_quote}。人群涌向门房。\n\n" + "潮声远了。" * 400
     artifact = ChapterArtifact(status="committed", polished_prose=prose)
     prefix = previous.model_copy(update={"current_chapter": 1})
     store.commit_chapter(previous, prefix, artifact)
-    replay = make_plan()
+    corrected = make_plan().model_copy(
+        update={
+            "chapter_mode": "finale",
+            "ending_hook_type": "series_finale",
+            "mandatory_payoffs": ["交公账簿", "守门人当众受审"],
+        }
+    )
+    corrected.scenes[0].goal = "追上已经涌向门房的人群，拦下冒名的管事"
+    wrong_hook = corrected.model_copy(update={"ending_hook_type": "volume_closure"})
+    replay = corrected.model_copy(deep=True)
     planned_excerpt = "在廊下公示粮仓缺额，继续隐去经手人"
     replay.scenes[0].goal = planned_excerpt
-    corrected = make_plan()
-    corrected.scenes[0].goal = "追上已经涌向门房的人群，拦下冒名的管事"
     evidence = {
         "scene_no": 1,
         "previous_excerpt": source_quote,
@@ -311,7 +318,11 @@ def test_preflight_rejects_reworded_replay_using_committed_prose_and_replans(sto
     }
     llm = FakeLLMClient(
         responses_by_stage={
-            "story_planning": [replay.model_dump_json(), corrected.model_dump_json()],
+            "story_planning": [
+                wrong_hook.model_dump_json(),
+                replay.model_dump_json(),
+                corrected.model_dump_json(),
+            ],
             "plan_replay_check": [
                 '{"replays":[',
                 json.dumps({"replays": [evidence]}),
@@ -322,20 +333,21 @@ def test_preflight_rejects_reworded_replay_using_committed_prose_and_replans(sto
         }
     )
     assert make_planner(store, llm).plan_chapter(BOOK, 2) == corrected
-    assert [call[-1] for call in llm.calls] == [
-        "story_planning",
-        "plan_replay_check",
-        "plan_replay_check",
-        "story_planning",
-        "plan_replay_check",
-    ]
-    assert source_quote not in llm.calls[0][1]
-    assert source_quote in llm.calls[1][1]
-    assert "上次输出截断" in llm.calls[2][0]
-    assert len(llm.calls[2][0]) < len(llm.calls[1][0])
-    assert llm.calls[2][1] == llm.calls[1][1]
-    assert "scenes[0]：重演第 1 章已完成的动作" in llm.calls[3][1]
-    assert planned_excerpt in llm.calls[3][1]
+    planning = [call[1] for call in llm.calls if call[-1] == "story_planning"]
+    replay_checks = [call for call in llm.calls if call[-1] == "plan_replay_check"]
+    assert len(planning) == len(replay_checks) == 3
+    assert source_quote not in planning[0]
+    assert source_quote in replay_checks[0][1]
+    assert "上次输出截断" in replay_checks[1][0]
+    assert len(replay_checks[1][0]) < len(replay_checks[0][0])
+    assert replay_checks[1][1] == replay_checks[0][1]
+    hook_error = "ending_hook_type：全书终章必须使用 series_finale。"
+    replay_error = "scenes[0]：重演第 1 章已完成的动作"
+    assert hook_error not in planning[0]
+    assert hook_error in planning[1] and replay_error not in planning[1]
+    assert planning[2].startswith(planning[0])
+    assert planning[2].count(hook_error) == 1
+    assert replay_error in planning[2] and planned_excerpt in planning[2]
     assert store.get_plan(BOOK, 2, version=1) == corrected
     assert store.get_plan(BOOK, 2, version=2) is None
     assert store.get_chapter_artifact(BOOK, 1) == artifact
