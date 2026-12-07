@@ -21,7 +21,7 @@ from novel_forge.v2 import (
     prepare_blueprint_freeze,
 )
 from novel_forge.v2.cli import main, make_parser
-from novel_forge.v2.llm_port import _model_override
+from novel_forge.v2.llm_port import ProviderOutputTruncated, _model_override
 from novel_forge.v2.pipeline import DEFAULT_CONFIG
 
 PROMPTS = DEFAULT_CONFIG / "prompts"
@@ -183,6 +183,32 @@ def test_skeleton_retries_then_revises_all_scenes_in_one_call(
     assert sum(call[-1] == "continuity_audit" for call in fake.calls) == 1
     assert all(finding.excerpt in revisions[0][1] for finding in findings)
     assert store.get_latest_skeleton(book, 1) == result
+
+
+def test_skeleton_build_retries_with_shorter_directions_after_truncation(
+    tmp_path, skeleton_factory, monkeypatch
+):
+    plan = plan_for(1)
+    store, book = setup_store(tmp_path, plan)
+    expected = skeleton_factory(plan=plan)
+    fake = FakeLLMClient([expected.model_dump_json()])
+    complete = fake.complete
+    users = []
+
+    def truncate_once(system, user, **options):
+        users.append(user)
+        if len(users) == 1:
+            raise ProviderOutputTruncated()
+        return complete(system, user, **options)
+
+    monkeypatch.setattr(fake, "complete", truncate_once)
+    builder = SkeletonBuilder(
+        store, fake, ContextAssembler(store), ContinuityAuditor(store, fake)
+    )
+    assert builder.build_skeleton(book, 1, max_retries=1) == expected
+    assert len(users) == 2
+    assert "finish_reason=length" in users[1]
+    assert "精简动作和对白要点" in users[1]
 
 
 def test_skeleton_revision_parse_failure_keeps_original_and_records_warning(

@@ -1,6 +1,6 @@
 为第 $chapter_no 章写规划。
 
-## 卷纲目标
+## 卷纲只读参考
 
 $volume_arc_goal
 

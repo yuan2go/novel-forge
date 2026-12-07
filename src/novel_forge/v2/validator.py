@@ -184,7 +184,7 @@ class PreFlightValidator:
         ledger: StateLedger,
         expected_mode: ChapterMode | None = None,
         *,
-        expected_payoffs: tuple[str, ...] = (),
+        expected_payoffs: tuple[str, ...] | None = None,
         enforce_scene_coverage: bool = True,
     ) -> ValidationResult:
         errors: list[str] = []
@@ -195,9 +195,11 @@ class PreFlightValidator:
             payoffs = {
                 payoff.strip() for payoff in plan.mandatory_payoffs if payoff.strip()
             }
-            if len(payoffs) < 2:
+            if expected_payoffs is None and len(payoffs) < 2:
                 errors.append("mandatory_payoffs：收官章节至少需要两项不同的清算事项。")
-            missing = [payoff for payoff in expected_payoffs if payoff not in payoffs]
+            missing = [
+                payoff for payoff in expected_payoffs or () if payoff not in payoffs
+            ]
             if missing:
                 errors.append(f"mandatory_payoffs：漏列冻结蓝图的收官事项 {missing}。")
             if mode == "finale" and plan.ending_hook_type != "series_finale":

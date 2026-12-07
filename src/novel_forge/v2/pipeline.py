@@ -232,7 +232,8 @@ class ChapterPipeline:
         if plan.chapter_no != chapter_no:
             raise ValueError(f"规划章节号必须为 {chapter_no}。")
         # COMPATIBILITY: A stored legacy plan can complete under the gate that admitted it.
-        expected_mode, expected_payoffs = None, ()
+        expected_mode = None
+        expected_payoffs = () if plan == saved else None
         assembled = None
         if plan != saved:
             assembled = self._assembler(book_id).build_planning_context(

@@ -11,7 +11,13 @@ from pydantic import BaseModel, ValidationError
 
 from .context_assembler import ContextAssembler, PlanningContext, prop_ownership
 from .dual_editor import ContinuityAuditor
-from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
+from .llm_port import (
+    LLMClient,
+    ProviderOutputTruncated,
+    llm_trace_context,
+    parse_json_strict,
+    text_digest,
+)
 from .models import ChapterPlan
 from .storage import StoryStore
 from .validator import PreFlightValidator
@@ -66,9 +72,21 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
         )
     elif context.ledger.pacing_history:
         ledger["pacing_guidance"] = context.ledger.pacing_history[-1].pacing_guidance
+    volume_reference = context.volume_arc_goal
+    if (volume := context.current_volume) is not None:
+        volume_reference = (
+            "【本卷大局参考（前序章节已演完的转折严禁在本章重演）】\n"
+            + json.dumps(
+                {
+                    "volume_goal": volume.volume_goal,
+                    "turning_points": volume.turning_points,
+                },
+                ensure_ascii=False,
+            )
+        )
     return Template(template).substitute(
         chapter_no=context.chapter_no,
-        volume_arc_goal=context.volume_arc_goal,
+        volume_arc_goal=volume_reference,
         ledger_json=json.dumps(ledger, ensure_ascii=False, indent=2),
         previous_chapter_tail=context.previous_chapter_tail,
         recent_deltas_json=json.dumps(
@@ -135,7 +153,9 @@ class ConflictPlanner:
             plan,
             context.ledger,
             expected_mode,
-            expected_payoffs=context.expected_payoffs,
+            expected_payoffs=context.expected_payoffs
+            if expected_mode is not None
+            else None,
         )
         issues = list(result.errors)
         if plan.chapter_no != context.chapter_no:
@@ -195,16 +215,28 @@ class ConflictPlanner:
                     "user_template_sha256": text_digest(template),
                 },
             ) as trace:
-                response = trace.complete(
-                    self._llm,
-                    system,
-                    user,
-                    temperature=0.45,
-                    json_mode=True,
-                    stage=_STAGE,
-                )
-
-                plan, failure = self._evaluate(response.text, context, attempt)
+                try:
+                    response = trace.complete(
+                        self._llm,
+                        system,
+                        user,
+                        temperature=0.45,
+                        json_mode=True,
+                        stage=_STAGE,
+                    )
+                except ProviderOutputTruncated:
+                    plan, failure = (
+                        None,
+                        PlanningAttemptFailure(
+                            attempt,
+                            "json",
+                            (
+                                "上次触及输出上限（finish_reason=length）。缩短场景和状态描述，输出完整 JSON。",
+                            ),
+                        ),
+                    )
+                else:
+                    plan, failure = self._evaluate(response.text, context, attempt)
                 if failure is not None:
                     trace.record_gate(
                         _STAGE,

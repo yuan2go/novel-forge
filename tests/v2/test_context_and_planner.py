@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from novel_forge.v2.llm_port import (
     ExistingProviderLLMAdapter,
     FakeLLMClient,
     LLMResponse,
+    ProviderOutputTruncated,
     llm_trace_context,
     parse_json_strict,
 )
@@ -656,6 +658,7 @@ def test_local_sdk_forwards_both_wire_options_and_stage_model(
     assert request["temperature"] == 0.45
     assert request["response_format"] == {"type": "json_object"}
     assert request["timeout"] == "repository-timeout"
+    assert "max_completion_tokens" not in request
     assert stored_spans(store, "call")[0].evidence["temperature_applied"] is True
 
 
@@ -706,3 +709,119 @@ def test_reasoning_model_omits_temperature_and_records_reason(
     monkeypatch.delenv("NOVEL_FORGE_V2_DEFAULT_MODEL")
     adapter.complete("system", "user", temperature=0.3, stage="story_planning")
     assert sent[1]["model"] == "legacy-model" and sent[1]["temperature"] == 0.3
+
+
+def test_deepseek_trace_keeps_requested_and_served_model_and_budget(
+    monkeypatch, store, caplog
+):
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "development")
+    monkeypatch.delenv("NOVEL_FORGE_NO_MODEL_DISPATCH", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_V2_PLANNER_MODEL", "deepseek-reasoner")
+    monkeypatch.setenv("NOVEL_FORGE_V2_MAX_TOKENS", "12000")
+    monkeypatch.delenv("NOVEL_FORGE_V2_PLANNER_MAX_TOKENS", raising=False)
+    sent = []
+    receipts = iter(["stop", "length"])
+
+    def transport(request, *, timeout):
+        assert request.full_url == "https://api.deepseek.com/chat/completions"
+        sent.append(json.loads(request.data))
+        reason = next(receipts)
+        return BytesIO(
+            json.dumps(
+                {
+                    "id": "fixture-receipt",
+                    "model": "deepseek-flash",
+                    "usage": {
+                        "completion_tokens": 12000 if reason == "length" else 5,
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                    },
+                    "choices": [
+                        {
+                            "finish_reason": reason,
+                            "message": {"content": "{" if reason == "length" else "{}"},
+                        }
+                    ],
+                }
+            ).encode()
+        )
+
+    provider = SimpleNamespace(
+        provider="deepseek", _transport=transport, _api_key="fixture"
+    )
+    adapter = ExistingProviderLLMAdapter(
+        provider, store=store, book_id=BOOK, chapter_no=1
+    )
+
+    result = adapter.complete(
+        "JSON", "prompt", temperature=0.4, json_mode=True, stage="story_planning"
+    )
+    assert result.model == "deepseek-flash" and result.text == "{}"
+    with pytest.raises(ProviderOutputTruncated, match="finish_reason=length"):
+        adapter.complete(
+            "JSON", "prompt", temperature=0.4, json_mode=True, stage="story_planning"
+        )
+
+    assert all(request["model"] == "deepseek-reasoner" for request in sent)
+    assert all(request["max_tokens"] == 12000 for request in sent)
+    assert all("max_completion_tokens" not in request for request in sent)
+    successful, truncated = stored_spans(store, "call")
+    for trace in (successful, truncated):
+        assert trace.evidence["requested_model"] == "deepseek-reasoner"
+        assert trace.evidence["returned_model"] == "deepseek-flash"
+        assert trace.evidence["model_mismatch"] is True
+        assert trace.evidence["max_output_tokens"] == 12000
+        assert trace.evidence["reasoning_tokens"] == 3
+    assert (
+        "requested_model=deepseek-reasoner returned_model=deepseek-flash" in caplog.text
+    )
+    assert successful.evidence["finish_reason"] == "stop"
+    assert truncated.evidence["finish_reason"] == "length"
+    assert truncated.evidence["truncated"] is True
+    assert truncated.evidence["outcome"] == "incomplete_output"
+    assert truncated.evidence["completion_tokens"] == 12000
+
+
+def test_openai_token_overrides_take_precedence_and_use_wire_key(monkeypatch, store):
+    monkeypatch.setenv("NOVEL_FORGE_ENVIRONMENT", "development")
+    monkeypatch.delenv("NOVEL_FORGE_NO_MODEL_DISPATCH", raising=False)
+    monkeypatch.setenv("NOVEL_FORGE_V2_DEFAULT_MODEL", "fixture-model")
+    monkeypatch.setenv("NOVEL_FORGE_V2_MAX_TOKENS", "10000")
+    monkeypatch.setenv("NOVEL_FORGE_V2_PLANNER_MAX_TOKENS", "12000")
+    monkeypatch.setenv("NOVEL_FORGE_V2_AUDITOR_MAX_TOKENS", "14000")
+    sent = []
+    adapter = _local_sdk_fixture(store, sent)
+    for stage in ("skeleton_revision", "continuity_audit", "delta_extraction"):
+        adapter.complete("JSON", "prompt", temperature=0.4, json_mode=True, stage=stage)
+    assert [request["max_completion_tokens"] for request in sent] == [
+        12000,
+        14000,
+        10000,
+    ]
+    assert all("max_tokens" not in request for request in sent)
+
+    monkeypatch.setenv("NOVEL_FORGE_V2_MAX_TOKENS", "0")
+    with pytest.raises(ValueError, match="NOVEL_FORGE_V2_MAX_TOKENS"):
+        adapter.complete("JSON", "prompt", temperature=0.4, stage="delta_extraction")
+    assert len(sent) == 3
+
+
+def test_planner_reuses_existing_retry_for_explicit_truncation(store):
+    plan = make_plan()
+    save_ledger(store, plan.chapter_no - 1)
+
+    class TruncatedOnce(FakeLLMClient):
+        def complete(self, system, user, *, temperature, json_mode=False, stage=""):
+            if not self.calls:
+                self.calls.append((system, user, temperature, json_mode, stage))
+                raise ProviderOutputTruncated()
+            return super().complete(
+                system, user, temperature=temperature, json_mode=json_mode, stage=stage
+            )
+
+    llm = TruncatedOnce([plan.model_dump_json()])
+    assert (
+        make_planner(store, llm).plan_chapter(BOOK, plan.chapter_no, max_retries=1)
+        == plan
+    )
+    assert len(llm.calls) == 2
+    assert "触及输出上限（finish_reason=length）" in llm.calls[-1][1]

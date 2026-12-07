@@ -447,7 +447,6 @@ def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
             "chapter_mode": "volume_climax",
             "ending_hook_type": "volume_closure",
             "mandatory_payoffs": [
-                *blueprint.volumes[0].turning_points,
                 blueprint.arcs[0].goal,
             ],
         }

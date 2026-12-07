@@ -17,6 +17,7 @@ from .models import (
     StateDelta,
     StateLedger,
     StoryTruth,
+    VolumeBlueprint,
 )
 from .pacing import arc_emotions, arcs_for_chapter
 from .storage import StoryStore
@@ -117,13 +118,12 @@ class PlanningContext:
     expected_chapter_mode: ChapterMode = "escalation"
     expected_payoffs: tuple[str, ...] = ()
     previous_committed_prose: str = ""
+    current_volume: VolumeBlueprint | None = None
 
     @property
     def volume_arc_goal(self) -> str:
-        if self.blueprint_slice is not None:
-            goal = self.blueprint_slice["volume_goal"]
-            if isinstance(goal, str):
-                return goal
+        if self.current_volume is not None:
+            return self.current_volume.volume_goal
         return self.ledger.volume_arc_goal
 
 
@@ -208,6 +208,7 @@ class ContextAssembler:
         gaps = self._active_info_gaps(ledger)
         blueprint = frozen_blueprint_for_ledger(self._store, ledger)
         blueprint_slice = None
+        volume = None
         mode: ChapterMode = "escalation"
         payoffs: list[str] = []
         if blueprint is not None:
@@ -234,10 +235,7 @@ class ContextAssembler:
                 )
             payoffs = [payoff for arc in arcs for payoff in arc.mandatory_payoffs]
             if mode in CLOSURE_MODES:
-                if volume is not None:
-                    payoffs.extend(volume.turning_points)
                 payoffs.extend(arc.goal for arc in arcs)
-            if mode == "finale":
                 resolved = {
                     *(
                         gap.gap_id
@@ -253,15 +251,12 @@ class ContextAssembler:
                 payoffs.extend(
                     f"清算真相 {truth.truth_id}：{truth.truth}"
                     for truth in blueprint.ground_truths
-                    if truth.truth_id not in resolved and truth not in forbidden
-                )
-                payoffs.extend(
-                    f"兑现价值冲突：{conflict.choice}，代价：{conflict.cost}，张力：{conflict.thematic_tension}"
-                    for conflict in blueprint.theme.value_conflicts
+                    if truth.truth_id not in resolved
+                    and truth.reveal_window_start <= chapter_no
+                    and (mode == "finale" or chapter_no <= truth.reveal_window_end)
                 )
             blueprint_slice = {
                 "theme": blueprint.theme.model_dump(mode="json"),
-                "volume_goal": volume.volume_goal if volume is not None else None,
                 "arcs": [arc.model_dump(mode="json") for arc in arcs],
                 "reveal_allowed": [
                     truth.model_dump(mode="json")
@@ -295,6 +290,7 @@ class ContextAssembler:
             recent_deltas=deltas,
             recent_delta_chapters=delta_chapters,
             blueprint_slice=blueprint_slice,
+            current_volume=volume,
             expected_chapter_mode=mode,
             previous_committed_prose=previous_committed_prose,
             expected_payoffs=tuple(

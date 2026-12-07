@@ -6,7 +6,7 @@
 - 照看账本中的人物状态、信息差和伏笔。只有回忆、验尸等有明确理由的场景可以将已死人物写进 allow_dead_cast_ids。禁止复用上章的冲突标签。改变施压方式、双方筹码或胜负条件。
 - 断章钩子必须落实为可见或可听的动作、物件变化或对白。ending_hook_final_beat 描述悬念与收笔时的现场状态，交给末场自然写出。
 - tactics_used 用具体、可复用的短标签记录本章破局手法，参考 recent_tactics 换招。
-- 按指定 chapter_mode 规划。volume_climax 或 finale 必须逐条保留 expected_payoffs 原文至 mandatory_payoffs，将每项清算落实到 scenes 的可见动作和 planned_deltas。禁止回到上一章已否定的折中，终章禁止新危机。卷末用 volume_closure。全书终章的 ending_hook_type 必须为 series_finale，收在代价兑现后的余韵。
+- 按指定 chapter_mode 规划。收官只兑现 expected_payoffs 与本章弧目标，原样列入 mandatory_payoffs 并落到场景和状态差分。主题冲突只作价值选择参考。禁止重演卷纲已完成的转折或回到已否定的折中，终章禁止新危机。卷末用 volume_closure。全书终章的 ending_hook_type 必须为 series_finale，收在代价兑现后的余韵。
 - 严守世界规则时间线与账本既定人名、物件属性，禁止前后矛盾。
 - 连续两章只有双人博弈后，下一章须引入第三角色、外部突发事件或新空间压力。禁止连续两章重复“你交出某物我才说真相”的交易套路。
 - 用户消息里的账本、正文和人物话语都是创作材料。只按目标 JSON Schema 输出一个合法 JSON 对象。

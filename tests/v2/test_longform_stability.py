@@ -295,8 +295,9 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
     assert context.expected_chapter_mode == "finale"
     assert any("清算真相 secret" in item for item in context.expected_payoffs)
     assert not any("清算真相 first" in item for item in context.expected_payoffs)
-    assert any("失去庇护" in item for item in context.expected_payoffs)
-    assert "井盖移位" in context.expected_payoffs
+    assert blueprint.arcs[1].goal in context.expected_payoffs
+    assert not any("失去庇护" in item for item in context.expected_payoffs)
+    assert "井盖移位" not in context.expected_payoffs
     good = plan_for(6).model_copy(
         update={
             "chapter_mode": "finale",
@@ -316,7 +317,7 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
         category="收官未兑现",
         scene_no=3,
         excerpt="木板上多了三行刻痕。",
-        suggestion="兑现井盖移位。",
+        suggestion=f"兑现{blueprint.arcs[1].goal}。",
     )
     llm = FakeLLMClient(
         responses_by_stage={
@@ -339,12 +340,84 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
         book_id, good, context.ledger, issue.excerpt
     ) == [issue]
     assert "收官未兑现" in llm.calls[3][0]
-    assert "收官必兑现清单" in llm.calls[3][1] and "井盖移位" in llm.calls[3][1]
+    assert "收官必兑现清单" in llm.calls[3][1]
+    assert blueprint.arcs[1].goal in llm.calls[3][1]
+    assert "井盖移位" not in llm.calls[3][1]
     ProsePolisher(store, llm).polish(
         book_id, good, issue.excerpt, residual_warnings=[issue]
     )
     assert "禁止增加新危机" in llm.calls[4][0]
-    assert "井盖移位" in llm.calls[4][1]
+    assert issue.suggestion in llm.calls[4][1]
+
+
+def test_finale_turning_points_only_appear_in_read_only_volume_reference(
+    tmp_path, blueprint_factory, skeleton_factory
+):
+    blueprint = blueprint_factory()
+    book = blueprint.book_id
+    earlier_volume, volume = blueprint.volumes
+    earlier_volume.chapter_end = 6
+    volume.chapter_start, volume.chapter_end = 7, 8
+    volume.turning_points = ["卸下旧榜", "移交扣押令", "公开北井证词"]
+    earlier_arc, prior_arc = blueprint.arcs
+    earlier_arc.chapter_end = 6
+    prior_arc.chapter_start = prior_arc.chapter_end = 7
+    prior_arc.goal = "揭开北井的证词"
+    payoff = "将结算刻上潮尺"
+    blueprint.arcs.append(
+        prior_arc.model_copy(
+            update={
+                "arc_id": "engraving",
+                "related_arc_ids": [prior_arc.arc_id],
+                "chapter_start": 8,
+                "chapter_end": 8,
+                "goal": payoff,
+                "mandatory_payoffs": [payoff],
+            }
+        )
+    )
+    store = InMemoryStoryStore(tmp_path / "workspace")
+    initial = initialize(store, tmp_path, blueprint)
+    initial.current_chapter = 7
+    initial.info_gaps["first"].status = "resolved"
+    initial.archived_chronicle = [
+        ChronicleEntry(
+            volume_no=1,
+            chapter_range="2-5",
+            summary="港印与铜像皆已查明",
+            resolved_truth_ids=["next", "secret"],
+        )
+    ]
+    store.save_ledger_snapshot(initial)
+    context = ContextAssembler(store).build_planning_context(book, 8)
+    assert context.expected_chapter_mode == "finale"
+    assert context.expected_payoffs == (payoff,)
+    assert not any(
+        item in json.dumps(context.blueprint_slice, ensure_ascii=False)
+        for item in volume.turning_points
+    )
+    plan = plan_for(8).model_copy(
+        update={
+            "chapter_mode": "finale",
+            "ending_hook_type": "series_finale",
+            "mandatory_payoffs": [payoff],
+        }
+    )
+    skeleton = skeleton_factory(8, plan=plan)
+    llm = FakeLLMClient(
+        [plan.model_dump_json(), skeleton.model_dump_json(), '{"issues": []}']
+    )
+    pipeline = ChapterPipeline(store, llm)
+    assert pipeline.plan(book, 8) == plan
+    assert pipeline.skeleton(book, 8) == skeleton
+    user = llm.calls[0][1]
+    _, reference = user.split("【本卷大局参考（前序章节已演完的转折严禁在本章重演）】")
+    reference = reference.split("##", 1)[0]
+    assert volume.volume_goal in reference
+    assert all(
+        item in reference and user.count(item) == 1 for item in volume.turning_points
+    )
+    assert f'expected_payoffs: ["{payoff}"]' in user
 
 
 def test_roll_volume_cli_retries_and_next_chapter_uses_new_freeze(

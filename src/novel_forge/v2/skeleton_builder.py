@@ -8,6 +8,7 @@ from .context_assembler import ContextAssembler
 from .dual_editor import ContinuityAuditor
 from .llm_port import (
     LLMClient,
+    ProviderOutputTruncated,
     json_validation_errors,
     llm_trace_context,
     parse_json_strict,
@@ -131,14 +132,21 @@ class SkeletonBuilder:
                     "previous_tail_sha256": text_digest(context.previous_chapter_tail),
                 },
             ) as trace:
-                response = trace.complete(
-                    self._llm,
-                    system,
-                    request,
-                    temperature=0.4,
-                    json_mode=True,
-                    stage=stage,
-                )
+                try:
+                    response = trace.complete(
+                        self._llm,
+                        system,
+                        request,
+                        temperature=0.4,
+                        json_mode=True,
+                        stage=stage,
+                    )
+                except ProviderOutputTruncated:
+                    errors = [
+                        "上次触及输出上限（finish_reason=length）。精简动作和对白要点，保留所有场次。"
+                    ]
+                    trace.record_gate(stage, {"status": "rejected", "errors": errors})
+                    continue
                 try:
                     skeleton = parse_json_strict(response.text, ChapterSkeleton)
                     errors = skeleton_alignment_errors(plan, skeleton)

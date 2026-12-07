@@ -278,6 +278,16 @@ class ProviderCompletionError(RuntimeError):
         super().__init__(f"Provider completion did not yield usable text ({outcome})")
 
 
+class ProviderOutputTruncated(ProviderCompletionError):
+    finish_reason = "length"
+
+    def __init__(self) -> None:
+        super().__init__("incomplete_output")
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} (finish_reason={self.finish_reason}, token limit reached)"
+
+
 def _token_count(usage: Mapping[str, object], key: str) -> int | None:
     value = usage.get(key)
     return value if type(value) is int and value >= 0 else None
@@ -330,6 +340,48 @@ def _model_override(stage: str) -> str:
     return next(
         (value for key in keys if (value := os.environ.get(key, "").strip())), ""
     )
+
+
+def _max_tokens_override(provider: str, stage: str) -> int | None:
+    keys = ["NOVEL_FORGE_V2_MAX_TOKENS"]
+    if stage == "story_planning" or stage in _BLUEPRINT_MODEL_STAGES | _SKELETON_STAGES:
+        keys.insert(0, "NOVEL_FORGE_V2_PLANNER_MAX_TOKENS")
+    elif stage in {"continuity_audit", "plan_replay_check"}:
+        keys.insert(0, "NOVEL_FORGE_V2_AUDITOR_MAX_TOKENS")
+    # CONSTRAINT: DeepSeek documents an API-wide maximum. OpenAI validates the
+    # selected model's output capacity for max_completion_tokens.
+    api_limit = 393_216 if provider == "deepseek" else 2_147_483_647
+    for key in keys:
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        if re.fullmatch(r"[0-9]{1,10}", raw) and 0 < (value := int(raw)) <= api_limit:
+            return value
+        raise ValueError(
+            f"{key} must be an integer between 1 and {api_limit} for {provider}"
+        )
+    return None
+
+
+def _receipt_model(
+    evidence: dict[str, JsonValue],
+    requested: str,
+    raw: object,
+    provider: str,
+    stage: str,
+) -> str:
+    returned = raw if isinstance(raw, str) and raw else None
+    mismatch = returned is not None and returned != requested
+    evidence.update({"returned_model": returned, "model_mismatch": mismatch})
+    if mismatch:
+        _LOGGER.warning(
+            "V2 model mismatch on %s/%s: requested_model=%s returned_model=%s",
+            provider,
+            stage or "completion",
+            requested,
+            returned,
+        )
+    return returned or requested
 
 
 def _temperature_supported(provider: str, model: str) -> bool:
@@ -509,16 +561,20 @@ class ExistingProviderLLMAdapter:
             raise ValueError(
                 "Configure a V2 stage model or NOVEL_FORGE_V2_DEFAULT_MODEL"
             )
+        max_tokens = _max_tokens_override(self.provider, stage)
         payload = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "max_completion_tokens": 8192,
         }
+        if max_tokens is not None:
+            key = (
+                "max_tokens" if self.provider == "deepseek" else "max_completion_tokens"
+            )
+            payload[key] = max_tokens
         if self.provider == "deepseek":
-            payload["max_tokens"] = payload.pop("max_completion_tokens")
             payload["thinking"] = {
                 "type": "enabled"
                 if model.startswith("deepseek-reasoner")
@@ -534,6 +590,8 @@ class ExistingProviderLLMAdapter:
         trace.model = model
         evidence: dict[str, JsonValue] = {
             "requested_model": model,
+            "returned_model": None,
+            "max_output_tokens": max_tokens,
             "temperature_applied": temperature_applied,
             "temperature_status": "forwarded"
             if temperature_applied
@@ -609,7 +667,15 @@ class ExistingProviderLLMAdapter:
             evidence.update(
                 {"request_sent": True, "provider_request_id": data.get("id")}
             )
+            returned_model = _receipt_model(
+                evidence, model, data.get("model"), self.provider, stage
+            )
             usage = data.get("usage") or {}
+            token_details = usage.get("completion_tokens_details")
+            if isinstance(token_details, Mapping):
+                evidence["reasoning_tokens"] = _token_count(
+                    token_details, "reasoning_tokens"
+                )
             evidence.update(
                 {
                     "prompt_tokens": _token_count(usage, "prompt_tokens"),
@@ -617,16 +683,17 @@ class ExistingProviderLLMAdapter:
                 }
             )
             choice = data["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            evidence["finish_reason"] = finish_reason
+            if finish_reason == "length":
+                evidence["truncated"] = True
+                raise ProviderOutputTruncated()
             text = choice["message"].get("content")
-            if (
-                choice.get("finish_reason") != "stop"
-                or not isinstance(text, str)
-                or not text.strip()
-            ):
+            if finish_reason != "stop" or not isinstance(text, str) or not text.strip():
                 raise ProviderCompletionError("incomplete_output")
             response = LLMResponse(
                 text,
-                str(data.get("model") or model),
+                returned_model,
                 evidence["prompt_tokens"],
                 evidence["completion_tokens"],
                 (perf_counter() - started) * 1000,
@@ -684,6 +751,7 @@ class ExistingProviderLLMAdapter:
                     "external_effect_id": request.external_effect_id,
                     "request_hash": request.request_hash,
                     "requested_model": request.model,
+                    "returned_model": None,
                 }
             )
             routed = _model_override(stage)
@@ -691,6 +759,16 @@ class ExistingProviderLLMAdapter:
                 raise ValueError(
                     "The admitted request does not match the configured V2 stage model"
                 )
+            if self.provider in {"openai", "deepseek"}:
+                admitted_cap = _token_count(
+                    request.request_payload, "max_output_tokens"
+                )
+                evidence["max_output_tokens"] = admitted_cap
+                configured_cap = _max_tokens_override(self.provider, stage)
+                if configured_cap is not None and configured_cap != admitted_cap:
+                    raise ValueError(
+                        "The configured V2 token limit differs from the admitted request"
+                    )
             if self.provider in {"codex-cli", "openai", "deepseek"}:
                 evidence["temperature_status"] = (
                     "omitted_for_reasoning_model"
@@ -733,6 +811,17 @@ class ExistingProviderLLMAdapter:
                 }
             )
             data = result.evidence
+            returned_model = _receipt_model(
+                evidence,
+                request.model,
+                data.get("served_model_id") or data.get("model_id"),
+                self.provider,
+                stage,
+            )
+            finish_reason = data.get("finish_reason")
+            evidence["finish_reason"] = finish_reason
+            if finish_reason == "length":
+                evidence["truncated"] = True
             raw_usage = data.get("usage")
             usage = raw_usage if isinstance(raw_usage, Mapping) else {}
             prompt_tokens = _token_count(usage, "input_tokens")
@@ -743,6 +832,8 @@ class ExistingProviderLLMAdapter:
             cost = data.get("cost")
             if isinstance(cost, dict):
                 evidence["cost"] = cost
+            if finish_reason == "length" and result.request_sent is True:
+                raise ProviderOutputTruncated()
             if result.outcome != "success":
                 raise ProviderCompletionError(
                     result.outcome, retriable=result.request_sent is not None
@@ -758,9 +849,7 @@ class ExistingProviderLLMAdapter:
                 text = json.dumps(output, ensure_ascii=False)
             response = LLMResponse(
                 text,
-                str(
-                    data.get("served_model_id") or data.get("model_id") or request.model
-                ),
+                returned_model,
                 prompt_tokens,
                 completion_tokens,
                 elapsed,
