@@ -259,6 +259,7 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": [plan.model_dump_json() for plan in plans],
+            "plan_replay_check": '{"replays":[]}',
             "chapter_skeleton": [skeleton.model_dump_json() for skeleton in skeletons],
             "skeleton_revision": revised.model_dump_json(),
             "continuity_audit": [
@@ -349,6 +350,7 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
     ]
     assert [call[-1] for call in fake.calls[first_chapter_calls:]] == [
         "story_planning",
+        "plan_replay_check",
         "chapter_skeleton",
         "continuity_audit",
         "skeleton_revision",

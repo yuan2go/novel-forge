@@ -455,6 +455,7 @@ def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": closing_plan.model_dump_json(),
+            "plan_replay_check": '{"replays":[]}',
             "continuity_audit": ['{"issues":[]}', '{"issues":[]}'],
             "prose_polishing": ["第一章定稿。", "第二章定稿。"],
             "delta_extraction": [LedgerPatch().model_dump_json()] * 2,
@@ -488,7 +489,7 @@ def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
     assert any("短暂喘息" in note for note in observations[-1].pacing_guidance)
     assert len(fake.calls) == 6
     pipeline.plan(book, 3)
-    planner = fake.calls[-1][1]
+    planner = next(call[1] for call in fake.calls if call[-1] == "story_planning")
     assert "已连续 2 章仅双人博弈" in planner and "第三角色" in planner
     after = ledger.model_copy(update={"current_chapter": 3})
     chapter_three = PacingObserver(blueprint).observe_chapter(3, plan_for(3), after)

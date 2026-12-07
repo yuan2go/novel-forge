@@ -19,6 +19,7 @@ from novel_forge.v2.llm_port import (
     parse_json_strict,
 )
 from novel_forge.v2.models import (
+    ChapterArtifact,
     ChapterPlan,
     CharacterState,
     InformationGap,
@@ -27,6 +28,7 @@ from novel_forge.v2.models import (
     StateDelta,
     StateLedger,
 )
+from novel_forge.v2.pipeline import ChapterPipeline
 from novel_forge.v2.planner import ConflictPlanner, PlanningGateError
 from novel_forge.v2.storage import InMemoryStoryStore
 from novel_forge.v2.validator import PreFlightValidator
@@ -290,6 +292,85 @@ def test_preflight_retries_with_precise_error_and_fenced_output_is_traced(store)
     assert gates[1].evidence["plan_version"] == 1
 
 
+def test_preflight_rejects_reworded_replay_using_committed_prose_and_replans(store):
+    previous = save_ledger(store, 0)
+    source_quote = "他把欠粮的数写上石栏，没写管事的姓名"
+    prose = f"{source_quote}。人群涌向门房。\n\n" + "潮声远了。" * 400
+    artifact = ChapterArtifact(status="committed", polished_prose=prose)
+    prefix = previous.model_copy(update={"current_chapter": 1})
+    store.commit_chapter(previous, prefix, artifact)
+    replay = make_plan()
+    planned_excerpt = "在廊下公示粮仓缺额，继续隐去经手人"
+    replay.scenes[0].goal = planned_excerpt
+    corrected = make_plan()
+    corrected.scenes[0].goal = "追上已经涌向门房的人群，拦下冒名的管事"
+    evidence = {
+        "scene_no": 1,
+        "previous_excerpt": source_quote,
+        "planned_excerpt": planned_excerpt,
+    }
+    llm = FakeLLMClient(
+        responses_by_stage={
+            "story_planning": [replay.model_dump_json(), corrected.model_dump_json()],
+            "plan_replay_check": [
+                '{"replays":[',
+                json.dumps({"replays": [evidence]}),
+                json.dumps(
+                    {"replays": [{**evidence, "previous_excerpt": "没有出现过的动作"}]}
+                ),
+            ],
+        }
+    )
+    assert make_planner(store, llm).plan_chapter(BOOK, 2) == corrected
+    assert [call[-1] for call in llm.calls] == [
+        "story_planning",
+        "plan_replay_check",
+        "plan_replay_check",
+        "story_planning",
+        "plan_replay_check",
+    ]
+    assert source_quote not in llm.calls[0][1]
+    assert source_quote in llm.calls[1][1]
+    assert "上次输出截断" in llm.calls[2][0]
+    assert len(llm.calls[2][0]) < len(llm.calls[1][0])
+    assert llm.calls[2][1] == llm.calls[1][1]
+    assert "scenes[0]：重演第 1 章已完成的动作" in llm.calls[3][1]
+    assert planned_excerpt in llm.calls[3][1]
+    assert store.get_plan(BOOK, 2, version=1) == corrected
+    assert store.get_plan(BOOK, 2, version=2) is None
+    assert store.get_chapter_artifact(BOOK, 1) == artifact
+    assert store.get_ledger(BOOK) == prefix
+
+
+def test_manual_plan_replay_keeps_previously_saved_plan(store):
+    previous = save_ledger(store, 0)
+    previous_excerpt = "她已经拉响了封港的钟"
+    store.commit_chapter(
+        previous,
+        previous.model_copy(update={"current_chapter": 1}),
+        ChapterArtifact(status="committed", polished_prose=previous_excerpt + "。"),
+    )
+    saved = make_plan()
+    store.save_plan(BOOK, saved)
+    edited = saved.model_copy(deep=True)
+    edited.scenes[0].turn = "再次鸣钟宣布封港"
+    path = store.workspace_dir / BOOK / "ch02_plan.json"
+    path.write_text(edited.model_dump_json(), encoding="utf-8")
+    replay = {
+        "scene_no": 1,
+        "previous_excerpt": previous_excerpt,
+        "planned_excerpt": edited.scenes[0].turn,
+    }
+    llm = FakeLLMClient(
+        responses_by_stage={"plan_replay_check": json.dumps({"replays": [replay]})}
+    )
+    with pytest.raises(ValueError, match="重演"):
+        ChapterPipeline(store, llm).draft(BOOK, 2, reread=True)
+    assert store.get_plan(BOOK, 2, version=1) == saved
+    assert store.get_plan(BOOK, 2, version=2) is None
+    assert [call[-1] for call in llm.calls] == ["plan_replay_check"]
+
+
 def test_invalid_json_wrong_types_and_wrong_chapter_exhaust_the_gate_without_saving(
     store,
 ):
@@ -442,6 +523,7 @@ def test_provider_adapter_can_record_each_standalone_call_for_a_bound_chapter(st
         ("scene_patching", "NOVEL_FORGE_V2_WRITER_MODEL"),
         ("prose_polishing", "NOVEL_FORGE_V2_POLISHER_MODEL"),
         ("continuity_audit", "NOVEL_FORGE_V2_AUDITOR_MODEL"),
+        ("plan_replay_check", "NOVEL_FORGE_V2_AUDITOR_MODEL"),
         ("delta_extraction", "NOVEL_FORGE_V2_EXTRACTOR_MODEL"),
     ],
 )

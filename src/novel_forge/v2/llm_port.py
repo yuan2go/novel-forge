@@ -296,6 +296,7 @@ _STAGE_MODELS = {
     "scene_rewrite": "NOVEL_FORGE_V2_WRITER_MODEL",
     "prose_polishing": "NOVEL_FORGE_V2_POLISHER_MODEL",
     "continuity_audit": "NOVEL_FORGE_V2_AUDITOR_MODEL",
+    "plan_replay_check": "NOVEL_FORGE_V2_AUDITOR_MODEL",
     "delta_extraction": "NOVEL_FORGE_V2_EXTRACTOR_MODEL",
     "ledger_delta_extraction": "NOVEL_FORGE_V2_EXTRACTOR_MODEL",
 }

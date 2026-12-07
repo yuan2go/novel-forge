@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -6,7 +7,7 @@ from novel_forge.v2 import InMemoryStoryStore, SceneRelayWriter
 from novel_forge.v2.context_assembler import ContextAssembler
 from novel_forge.v2.delta_extractor import StateDeltaExtractor, apply_ledger_patch
 from novel_forge.v2.dual_editor import ContinuityAuditor, ProsePolisher
-from novel_forge.v2.llm_port import FakeLLMClient
+from novel_forge.v2.llm_port import FakeLLMClient, ProviderCompletionError
 from novel_forge.v2.models import (
     AuditIssue,
     ChapterPlan,
@@ -370,3 +371,68 @@ def test_invalid_audit_degrades_to_warning(store, responses):
         "渡船靠岸了。",
     )
     assert [issue.category for issue in issues] == ["audit_unavailable"]
+
+
+@pytest.mark.parametrize("provider_truncation", [False, True])
+def test_truncated_audit_retries_with_short_prompt_and_fresh_trace(
+    store, monkeypatch, provider_truncation
+):
+    issue = {
+        "severity": "critical_continuity",
+        "category": "物件分身",
+        "scene_no": 1,
+        "excerpt": "两人各持同一张票",
+        "suggestion": "只留一人持票",
+    }
+    fake = FakeLLMClient(['{"issues":[', json.dumps({"issues": [issue]})])
+    complete = fake.complete
+
+    def first_attempt(*args, **kwargs):
+        response = complete(*args, **kwargs)
+        if provider_truncation and len(fake.calls) == 1:
+            raise ProviderCompletionError("incomplete_output")
+        return response
+
+    monkeypatch.setattr(fake, "complete", first_attempt)
+    plan = store.get_latest_plan(BOOK, CHAPTER)
+    auditor = ContinuityAuditor(store, fake)
+    result = auditor.audit(
+        BOOK, plan, store.get_ledger(BOOK), "两人各持同一张票。", skeleton_version=2
+    )
+    assert result == [AuditIssue.model_validate(issue)]
+    assert len(fake.calls) == 2
+    assert "上次核查输出截断" in fake.calls[1][0]
+    assert "章骨架" in fake.calls[1][0]
+    assert len(fake.calls[1][0]) < len(fake.calls[0][0])
+    assert fake.calls[0][1] == fake.calls[1][1]
+    gates = [row for row in store._traces.values() if row.span_id == "gate"]
+    assert [row.evidence["status"] for row in gates] == ["retrying", "warn_only"]
+    assert [row.evidence["attempt"] for row in gates] == [1, 2]
+    assert gates[1].evidence["retry_of"] == gates[0].trace_id
+    assert gates[1].trace_id != gates[0].trace_id
+    assert all(row.evidence["skeleton_version"] == 2 for row in gates)
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_audit_retry_is_bounded_and_uncertain_provider_result_is_not_retried(
+    store, monkeypatch, uncertain
+):
+    fake = FakeLLMClient(['{"issues":[', '{"issues":[', '{"issues":[]}'])
+    complete = fake.complete
+
+    def first_attempt(*args, **kwargs):
+        response = complete(*args, **kwargs)
+        if uncertain:
+            raise ProviderCompletionError("incomplete_output", retriable=False)
+        return response
+
+    monkeypatch.setattr(fake, "complete", first_attempt)
+    result = ContinuityAuditor(store, fake).audit(
+        BOOK,
+        store.get_latest_plan(BOOK, CHAPTER),
+        store.get_ledger(BOOK),
+        "短场正文。",
+        final_check=True,
+    )
+    assert [issue.category for issue in result] == ["audit_unavailable"]
+    assert len(fake.calls) == (1 if uncertain else 2)

@@ -116,6 +116,7 @@ class PlanningContext:
 
     expected_chapter_mode: ChapterMode = "escalation"
     expected_payoffs: tuple[str, ...] = ()
+    previous_committed_prose: str = ""
 
     @property
     def volume_arc_goal(self) -> str:
@@ -194,9 +195,14 @@ class ContextAssembler:
         )
         deltas: list[StateDelta] = []
         delta_chapters: list[int] = []
+        previous_committed_prose = ""
         for previous_chapter in range(max(1, chapter_no - 3), chapter_no):
             artifact = self._store.get_chapter_artifact(book_id, previous_chapter)
-            if artifact is not None and artifact.committed_deltas:
+            if artifact is None:
+                continue
+            if previous_chapter == chapter_no - 1 and artifact.status == "committed":
+                previous_committed_prose = artifact.polished_prose or ""
+            if artifact.committed_deltas:
                 deltas.extend(artifact.committed_deltas)
                 delta_chapters.append(previous_chapter)
         gaps = self._active_info_gaps(ledger)
@@ -290,6 +296,7 @@ class ContextAssembler:
             recent_delta_chapters=delta_chapters,
             blueprint_slice=blueprint_slice,
             expected_chapter_mode=mode,
+            previous_committed_prose=previous_committed_prose,
             expected_payoffs=tuple(
                 dict.fromkeys(payoff.strip() for payoff in payoffs if payoff.strip())
             ),

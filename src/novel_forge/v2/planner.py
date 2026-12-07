@@ -1,4 +1,4 @@
-"""INVARIANT: The V2 planner saves a candidate only after the deterministic preflight passes."""
+"""INVARIANT: The V2 planner saves a candidate only after preflight passes."""
 
 import json
 from collections.abc import Sequence
@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ValidationError
 
 from .context_assembler import ContextAssembler, PlanningContext, prop_ownership
+from .dual_editor import ContinuityAuditor
 from .llm_port import LLMClient, llm_trace_context, parse_json_strict, text_digest
 from .models import ChapterPlan
 from .storage import StoryStore
@@ -107,6 +108,7 @@ class ConflictPlanner:
         self._assembler = assembler
         self._validator = validator
         self._prompts_dir = prompts_dir
+        self._auditor = ContinuityAuditor(store, llm, prompts_dir)
 
     def _evaluate(
         self,
@@ -138,6 +140,10 @@ class ConflictPlanner:
             )
         if not result.passed and not issues:
             issues.append("ChapterPlan：未通过规划前置校验。")
+        if not issues:
+            issues = self._auditor.plan_replay_errors(
+                context.book_id, plan, context.previous_committed_prose
+            )
         if issues:
             return None, PlanningAttemptFailure(attempt, "preflight", tuple(issues))
         return plan, None

@@ -190,7 +190,8 @@ class PreFlightValidator:
         errors: list[str] = []
         if expected_mode is not None and plan.chapter_mode != expected_mode:
             errors.append(f"chapter_mode：必须采用本章的 {expected_mode} 模式。")
-        if (expected_mode or plan.chapter_mode) in CLOSURE_MODES:
+        mode = expected_mode or plan.chapter_mode
+        if mode in CLOSURE_MODES:
             payoffs = {
                 payoff.strip() for payoff in plan.mandatory_payoffs if payoff.strip()
             }
@@ -199,7 +200,9 @@ class PreFlightValidator:
             missing = [payoff for payoff in expected_payoffs if payoff not in payoffs]
             if missing:
                 errors.append(f"mandatory_payoffs：漏列冻结蓝图的收官事项 {missing}。")
-            if plan.ending_hook_type not in CLOSURE_HOOKS:
+            if mode == "finale" and plan.ending_hook_type != "series_finale":
+                errors.append("ending_hook_type：全书终章必须使用 series_finale。")
+            elif mode == "volume_climax" and plan.ending_hook_type not in CLOSURE_HOOKS:
                 errors.append(
                     "ending_hook_type：收官须使用 volume_closure 或 series_finale。"
                 )

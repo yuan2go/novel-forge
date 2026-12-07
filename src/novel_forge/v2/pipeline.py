@@ -233,6 +233,7 @@ class ChapterPipeline:
             raise ValueError(f"规划章节号必须为 {chapter_no}。")
         # COMPATIBILITY: A stored legacy plan can complete under the gate that admitted it.
         expected_mode, expected_payoffs = None, ()
+        assembled = None
         if plan != saved:
             assembled = self._assembler(book_id).build_planning_context(
                 book_id, chapter_no
@@ -251,6 +252,12 @@ class ChapterPipeline:
         )
         if not result.passed:
             raise ValueError("\n".join(result.errors))
+        if assembled is not None and assembled.previous_committed_prose:
+            replays = ContinuityAuditor(
+                self.store, self._client(), self._prompts_dir
+            ).plan_replay_errors(book_id, plan, assembled.previous_committed_prose)
+            if replays:
+                raise ValueError("\n".join(replays))
         if reread:
             self.store.load_plan_from_workspace(book_id, chapter_no, expected_plan=plan)
         return plan

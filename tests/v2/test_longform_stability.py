@@ -305,6 +305,11 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
         }
     )
     new_crisis = good.model_copy(update={"ending_hook_type": "sudden_crisis"})
+    volume_hook = good.model_copy(update={"ending_hook_type": "volume_closure"})
+    assert not PreFlightValidator.validate_plan(new_crisis, context.ledger).passed
+    assert PreFlightValidator.validate_plan(
+        volume_hook.model_copy(update={"chapter_mode": "volume_climax"}), context.ledger
+    ).passed
     missing = good.model_copy(update={"mandatory_payoffs": []})
     issue = AuditIssue(
         severity="critical_continuity",
@@ -316,7 +321,7 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
     llm = FakeLLMClient(
         responses_by_stage={
             "story_planning": [
-                new_crisis.model_dump_json(),
+                volume_hook.model_dump_json(),
                 missing.model_dump_json(),
                 good.model_dump_json(),
             ],
@@ -328,7 +333,7 @@ def test_finale_plan_retries_and_auditor_checks_explicit_payoffs(initialized):
     )
     pipeline = ChapterPipeline(store, llm)
     assert pipeline.plan(book_id, 6) == good
-    assert "ending_hook_type" in llm.calls[1][1]
+    assert "全书终章必须使用 series_finale" in llm.calls[1][1]
     assert "漏列冻结蓝图" in llm.calls[2][1]
     assert ContinuityAuditor(store, llm).audit(
         book_id, good, context.ledger, issue.excerpt
