@@ -436,7 +436,7 @@ def test_saved_legacy_plan_with_repeated_goals_can_still_finish():
 
 
 def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
-    tmp_path, blueprint_factory, monkeypatch
+    tmp_path, blueprint_factory, monkeypatch, plan_replay_report
 ):
     blueprint = blueprint_factory()
     book = blueprint.book_id
@@ -455,7 +455,7 @@ def test_pacing_after_commit_and_recovery_injects_chapter_three_guidance(
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": closing_plan.model_dump_json(),
-            "plan_replay_check": '{"replays":[]}',
+            "plan_replay_check": plan_replay_report(),
             "continuity_audit": ['{"issues":[]}', '{"issues":[]}'],
             "prose_polishing": ["第一章定稿。", "第二章定稿。"],
             "delta_extraction": [LedgerPatch().model_dump_json()] * 2,

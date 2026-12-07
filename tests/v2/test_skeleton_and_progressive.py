@@ -242,7 +242,7 @@ def test_writer_receives_only_current_script_and_next_boundary_and_rejects_repla
 
 
 def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
-    tmp_path, blueprint_factory, skeleton_factory
+    tmp_path, blueprint_factory, skeleton_factory, plan_replay_report
 ):
     blueprint = blueprint_factory()
     book = blueprint.book_id
@@ -259,7 +259,7 @@ def test_real_pipeline_entrypoints_run_two_frozen_blueprint_chapters(
     fake = FakeLLMClient(
         responses_by_stage={
             "story_planning": [plan.model_dump_json() for plan in plans],
-            "plan_replay_check": '{"replays":[]}',
+            "plan_replay_check": plan_replay_report(),
             "chapter_skeleton": [skeleton.model_dump_json() for skeleton in skeletons],
             "skeleton_revision": revised.model_dump_json(),
             "continuity_audit": [

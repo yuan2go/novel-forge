@@ -292,7 +292,9 @@ def test_preflight_retries_with_precise_error_and_fenced_output_is_traced(store)
     assert gates[1].evidence["plan_version"] == 1
 
 
-def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(store):
+def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(
+    store, plan_replay_report
+):
     previous = save_ledger(store, 0)
     source_quote = "他把欠粮的数写上石栏，没写管事的姓名"
     prose = f"{source_quote}。人群涌向门房。\n\n" + "潮声远了。" * 400
@@ -312,7 +314,8 @@ def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(store):
     planned_excerpt = "在廊下公示粮仓缺额，继续隐去经手人"
     replay.scenes[0].goal = planned_excerpt
     evidence = {
-        "scene_no": 1,
+        "previous_status": "completed",
+        "planned_use": "attempt",
         "previous_excerpt": source_quote,
         "planned_excerpt": planned_excerpt,
     }
@@ -325,9 +328,9 @@ def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(store):
             ],
             "plan_replay_check": [
                 '{"replays":[',
-                json.dumps({"replays": [evidence]}),
-                json.dumps(
-                    {"replays": [{**evidence, "previous_excerpt": "没有出现过的动作"}]}
+                plan_replay_report(opening_goal=evidence),
+                plan_replay_report(
+                    opening_goal={**evidence, "previous_excerpt": "没有出现过的动作"}
                 ),
             ],
         }
@@ -354,7 +357,7 @@ def test_finale_retry_preserves_both_hook_and_confirmed_replay_failures(store):
     assert store.get_ledger(BOOK) == prefix
 
 
-def test_manual_plan_replay_keeps_previously_saved_plan(store):
+def test_manual_plan_replay_keeps_previously_saved_plan(store, plan_replay_report):
     previous = save_ledger(store, 0)
     previous_excerpt = "她已经拉响了封港的钟"
     store.commit_chapter(
@@ -370,17 +373,113 @@ def test_manual_plan_replay_keeps_previously_saved_plan(store):
     path.write_text(edited.model_dump_json(), encoding="utf-8")
     replay = {
         "scene_no": 1,
+        "field": "turn",
         "previous_excerpt": previous_excerpt,
         "planned_excerpt": edited.scenes[0].turn,
     }
     llm = FakeLLMClient(
-        responses_by_stage={"plan_replay_check": json.dumps({"replays": [replay]})}
+        responses_by_stage={"plan_replay_check": plan_replay_report(replay)}
     )
     with pytest.raises(ValueError, match="重演"):
         ChapterPipeline(store, llm).draft(BOOK, 2, reread=True)
     assert store.get_plan(BOOK, 2, version=1) == saved
     assert store.get_plan(BOOK, 2, version=2) is None
     assert [call[-1] for call in llm.calls] == ["plan_replay_check"]
+
+
+@pytest.fixture
+def chen_chao_opening(store):
+    path = Path(__file__).parent / "fixtures" / "chen_chao_opening_replay.json"
+    sample = json.loads(path.read_bytes())
+    before = save_ledger(store, 6)
+    after = before.model_copy(update={"current_chapter": sample["previous_chapter"]})
+    prose = sample["completed_disclosure"] + "\n\n" + sample["previous_ending"]
+    store.commit_chapter(
+        before,
+        after,
+        ChapterArtifact(status="committed", polished_prose=prose),
+    )
+    return sample
+
+
+def test_live_opening_replay_is_replanned_when_second_attempt_was_interrupted(
+    store, chen_chao_opening, plan_replay_report
+):
+    sample = chen_chao_opening
+    candidate = make_plan(sample["chapter"])
+    candidate.scenes[0] = candidate.scenes[0].model_copy(
+        update=sample["replayed_opening_plan"]
+    )
+    corrected = candidate.model_copy(deep=True)
+    corrected.scenes[0] = corrected.scenes[0].model_copy(
+        update=sample["continuation_opening_plan"]
+    )
+    evidence = {
+        "previous_status": "completed",
+        "planned_use": "attempt",
+        "previous_excerpt": sample["completed_disclosure_quote"],
+        "planned_excerpt": candidate.scenes[0].goal,
+    }
+    llm = FakeLLMClient(
+        responses_by_stage={
+            "story_planning": [
+                candidate.model_dump_json(),
+                corrected.model_dump_json(),
+            ],
+            "plan_replay_check": [
+                '{"replays":[]}',
+                plan_replay_report(opening_goal=evidence),
+                plan_replay_report(),
+            ],
+        }
+    )
+    assert "没有往下写任何字" in sample["replayed_opening_prose"]
+    assert make_planner(store, llm).plan_chapter(BOOK, sample["chapter"]) == corrected
+    audit = llm.calls[1]
+    assert sample["completed_disclosure_quote"] in audit[1]
+    assert candidate.scenes[0].goal in audit[1]
+    assert candidate.scenes[0].exit_state in audit[1]
+    assert "这次受阻或结果不同" in audit[0]
+    assert "漏查首场目标" in llm.calls[2][0]
+    assert any(
+        span.evidence.get("reason") == "opening_goal_unchecked"
+        for span in stored_spans(store, "gate")
+    )
+    assert "重演第 7 章已完成的动作" in llm.calls[3][1]
+    assert candidate.scenes[0].goal in llm.calls[3][1]
+    assert store.get_plan(BOOK, sample["chapter"], version=1) == corrected
+
+
+@pytest.mark.parametrize("planned_use", ["reference", "consequence", "attempt"])
+def test_live_opening_allows_reference_consequences_or_an_unfinished_step(
+    store, chen_chao_opening, plan_replay_report, planned_use
+):
+    sample = chen_chao_opening
+    continued = make_plan(sample["chapter"])
+    opening = sample["continuation_opening_plan"].copy()
+    previous_status = "completed"
+    earlier_quote = sample["completed_disclosure_quote"]
+    if planned_use == "reference":
+        opening["goal"] = f"以对白回指上章：{sample['continuation_dialogue']}"
+    elif planned_use == "attempt":
+        opening["goal"] = "把真实缺口和完整账目刻上潮尺"
+        previous_status = "unfinished"
+        earlier_quote = "我让它自己上潮尺。"
+    continued.scenes[0] = continued.scenes[0].model_copy(update=opening)
+    evidence = {
+        "previous_status": previous_status,
+        "planned_use": planned_use,
+        "previous_excerpt": earlier_quote,
+        "planned_excerpt": opening["goal"],
+    }
+    llm = FakeLLMClient(
+        responses_by_stage={
+            "story_planning": continued.model_dump_json(),
+            "plan_replay_check": plan_replay_report(opening_goal=evidence),
+        }
+    )
+    assert make_planner(store, llm).plan_chapter(BOOK, sample["chapter"]) == continued
+    assert [call[-1] for call in llm.calls] == ["story_planning", "plan_replay_check"]
 
 
 def test_invalid_json_wrong_types_and_wrong_chapter_exhaust_the_gate_without_saving(

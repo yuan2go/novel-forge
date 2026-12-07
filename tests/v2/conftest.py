@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from novel_forge.v2 import (
@@ -150,6 +152,23 @@ def skeleton_factory():
         )
 
     return make
+
+
+@pytest.fixture
+def plan_replay_report():
+    def render(*replays, opening_goal=None):
+        if opening_goal is None:
+            opening_goal = {
+                "previous_status": "not_found",
+                "planned_use": "new_action",
+                "previous_excerpt": "",
+                "planned_excerpt": "",
+            }
+        return json.dumps(
+            {"opening_goal": opening_goal, "replays": replays}, ensure_ascii=False
+        )
+
+    return render
 
 
 def pytest_configure(config):
