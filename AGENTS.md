@@ -80,8 +80,9 @@ Ordinary non-migration production comments require `WHY:`, `INVARIANT:`, `CONSTR
 
 ## Skills
 
-Root `skills/` is the source. Generate `.claude/skills/` with `make sync-skills`; never
-hand-edit generated copies. Skills cannot bypass Authority, schema, storage, copyright,
+Root `skills/` holds the novel workflow Skills. Generate `.claude/skills/` with
+`make sync-skills` and edit the source files. Engineering Skills live under
+`.dev/skills/`. Skills cannot bypass Authority, schema, storage, copyright,
 Provider, permission or quality gates.
 
 Vendored `mattpocock/skills` are coding-agent tools governed by these rules. Their

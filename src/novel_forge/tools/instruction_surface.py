@@ -118,9 +118,10 @@ def _discover_instruction_candidates(
         path = root / relative
         if path.is_file():
             discovered.add(path)
-    skills = root / "skills"
-    if skills.is_dir():
-        discovered.update(path for path in skills.rglob("*") if path.is_file())
+    for directory in ("skills", ".dev/skills"):
+        skills = root / directory
+        if skills.is_dir():
+            discovered.update(path for path in skills.rglob("*") if path.is_file())
     for name in HIDDEN_AGENT_ROOTS:
         hidden_root = root / name
         if not hidden_root.is_dir():

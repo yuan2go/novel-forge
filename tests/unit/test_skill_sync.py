@@ -38,6 +38,25 @@ class SkillSyncTests(unittest.TestCase):
             self.assertTrue((target / "quality-review" / "SKILL.md").exists())
             self.assertTrue((target / "reader-feedback" / "SKILL.md").exists())
 
+    def test_sync_replaces_generated_legacy_and_development_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "runtime-skills"
+            stale = target / "character-design" / "legacy-calibration-20261003.md"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("Old generated file", encoding="utf-8")
+            dev = target / "ask-matt" / "SKILL.md"
+            dev.parent.mkdir()
+            dev.write_text("Old generated engineering Skill", encoding="utf-8")
+
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "--root", str(ROOT), "--target", str(target)],
+                check=True, capture_output=True,
+            )
+
+            self.assertFalse(dev.exists())
+            self.assertFalse(stale.exists())
+            self.assertTrue((stale.parent / "SKILL.md").is_file())
+
     def test_check_detects_runtime_skill_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "runtime-skills"

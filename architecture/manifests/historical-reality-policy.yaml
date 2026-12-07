@@ -131,6 +131,7 @@
     "CLAUDE.md",
     ".github",
     ".claude",
+    ".dev/skills",
     "Makefile",
     "architecture/manifests",
     "architecture/reality-evidence.json",
@@ -182,7 +183,7 @@
     }
   },
   "immutable_coding_tool_examples": {
-    "skills/improve-codebase-architecture/SKILL.md": "552240a5ab5cec6b67c15dd1ad6e9f6962b1bca6ce870059a8c2713760c20392",
-    "skills/setup-matt-pocock-skills/domain.md": "593a7042218689f1d24df89df14eaf0a20e19e0d0a7d479a01947ac78f0784b9"
+    ".dev/skills/improve-codebase-architecture/SKILL.md": "552240a5ab5cec6b67c15dd1ad6e9f6962b1bca6ce870059a8c2713760c20392",
+    ".dev/skills/setup-matt-pocock-skills/domain.md": "593a7042218689f1d24df89df14eaf0a20e19e0d0a7d479a01947ac78f0784b9"
   }
 }

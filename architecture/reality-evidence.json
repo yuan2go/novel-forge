@@ -10756,7 +10756,7 @@
   "projection_source": {
     "authority": "EXECUTABLE_CODE",
     "identity_scope": "IMPLEMENTATION_TREE_IDENTITY_V3",
-    "implementation_tree_sha": "sha256:793e97cff36af5b274fe94d7055b8b876aeb824fb03cc93442f3eb20e34bcaee"
+    "implementation_tree_sha": "sha256:868f8e50be8b5a96d18a81f9178d7ad318703999f34ebc4404b3c1237794233b"
   },
   "role_definitions": {
     "AUTHORITY": "Owns a business decision and is the only writer of that state.",

@@ -178,7 +178,7 @@ def _immutable_coding_tool_examples(root, policy, instruction_report):
     for relative, digest in policy.get('immutable_coding_tool_examples', {}).items():
         item = sources.get(relative, {})
         path = root / relative
-        if (not relative.startswith('skills/') or not path.resolve().is_relative_to(root)
+        if (not relative.startswith(('skills/', '.dev/skills/')) or not path.resolve().is_relative_to(root)
                 or item.get('kind') != 'CODING_AGENT_SKILL_SOURCE'
                 or item.get('consumer') != 'coding-agent' or not path.is_file()
                 or sha256(path.read_bytes()).hexdigest() != digest):

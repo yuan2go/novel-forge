@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Sync repository Skills into a Claude Code runtime skills directory.
 
-The repository root `skills/` directory remains the source of truth.
-The default target `.claude/skills/` is intended as generated runtime output.
+The source is the novel workflow directory `skills/`.
+The default target `.claude/skills/` contains generated runtime copies.
 """
 
 from __future__ import annotations
@@ -48,9 +48,16 @@ def build_plan(root: Path, target: Path, prune: bool) -> SyncPlan:
     else:
         drifted = copied[:]
 
-    if prune and target.exists():
+    dev_root = root / ".dev" / "skills"
+    dev_names = find_skill_dirs(dev_root).keys() if dev_root.is_dir() else ()
+    if target.exists():
         for path in sorted(target.iterdir()):
-            if path.is_dir() and (path / "SKILL.md").exists() and path.name not in source_skills:
+            if (
+                path.is_dir()
+                and (path / "SKILL.md").exists()
+                and path.name not in source_skills
+                and (prune or path.name in dev_names)
+            ):
                 pruned.append(path.name)
 
     return SyncPlan(source=source_root, target=target, copied=copied, pruned=pruned, drifted=drifted)
@@ -73,13 +80,14 @@ def sync_skills(root: Path, target: Path, prune: bool, dry_run: bool) -> SyncPla
         return plan
 
     target.mkdir(parents=True, exist_ok=True)
-    source_skills = find_skill_dirs(plan.source)
-    for name, source in source_skills.items():
+    for name in [*plan.drifted, *plan.pruned]:
         destination = target / name
-        shutil.copytree(source, destination, dirs_exist_ok=True)
-
-    for name in plan.pruned:
-        shutil.rmtree(target / name)
+        if destination.is_symlink() or destination.resolve().parent != target.resolve():
+            raise ValueError(f"Generated Skill destination escapes its target: {destination}")
+        if destination.exists():
+            shutil.rmtree(destination)
+        if name in plan.drifted:
+            shutil.copytree(plan.source / name, destination)
 
     return plan
 
