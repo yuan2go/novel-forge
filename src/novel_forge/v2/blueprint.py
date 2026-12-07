@@ -1,5 +1,3 @@
-"""INVARIANT: Editable blueprint drafts and published freezes have distinct lifecycles."""
-
 import ctypes
 import json
 import os
@@ -574,7 +572,6 @@ def blueprint_payload(
         )
     ):
         return payload
-    # COMPATIBILITY: Existing immutable freezes predate these three fields.
     legacy = {
         **payload,
         "arcs": [
@@ -699,7 +696,6 @@ def validate_freeze_binding(
 
 
 def _publish_directory(stage: Path, target: Path) -> None:
-    # INVARIANT: POSIX rename may clobber an existing empty directory without an exclusive flag.
     if os.name == "nt":
         os.rename(stage, target)
         return
@@ -728,7 +724,6 @@ def _publish_directory(stage: Path, target: Path) -> None:
 
 
 def _sync_directory(path: Path) -> None:
-    # WORKAROUND: Windows cannot fsync directory handles through os.open.
     if os.name != "nt":
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:

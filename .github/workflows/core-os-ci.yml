@@ -15,7 +15,7 @@ env:
 jobs:
   backend-qualification:
     name: Repository PR Governance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       P0_PROFILE: ci
@@ -31,7 +31,11 @@ jobs:
       - name: Bind checkout to workflow SHA
         run: test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
       - name: Install backend qualification dependencies
-        run: python -m pip install -e ".[test,industrial]"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          python -m pip install -e ".[test,industrial,ingestion]"
       - name: Resolve exact comparison baseline
         env:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

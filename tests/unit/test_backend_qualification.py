@@ -26,6 +26,7 @@ from novel_forge.tools.backend_qualification import (
     SubprocessProcessRunner,
     run_qualification,
 )
+from novel_forge.tools.documentation_reality import CANONICAL_DOCUMENTS
 from scripts import run_authority_postgres_tests
 
 
@@ -41,7 +42,7 @@ def _documentation_report() -> str:
             "status": "PASS",
             "tested_sha": SHA,
             "inventory_sha256": "sha256:" + "d" * 64,
-            "canonical_document_count": 5,
+            "canonical_document_count": len(CANONICAL_DOCUMENTS),
             "capability_count": 13,
             "source_comment_count": 1,
             "module_docstring_count": 1,
@@ -406,6 +407,7 @@ class BackendQualificationCliTests(unittest.TestCase):
         self.assertEqual(payload["gates"], list(manifest.required_gates))
         self.assertEqual(payload["profile"], "inspection")
 
+    @patch.dict(os.environ, {"GITHUB_SHA": SHA})
     def test_documentation_reality_failure_is_an_explicit_fail_fast_gate(
         self,
     ) -> None:
@@ -462,6 +464,7 @@ class BackendQualificationCliTests(unittest.TestCase):
         self.assertEqual(statuses["static-and-manifests"], "NOT_RUN")
         self.assertFalse(any("p0-backend-static" in command for command in commands))
 
+    @patch.dict(os.environ, {"GITHUB_SHA": SHA})
     def test_failed_static_gate_writes_partial_report_and_marks_dependents_not_run(
         self,
     ) -> None:
@@ -749,6 +752,7 @@ class BackendQualificationCliTests(unittest.TestCase):
         self.assertFalse(any("*" in argument for argument in command))
         self.assertIn("--junitxml=/tmp/backend.xml", command)
 
+    @patch.dict(os.environ, {"GITHUB_SHA": SHA})
     def test_total_timeout_bounds_source_and_static_subprocesses(self) -> None:
         observed_timeouts: list[float] = []
 

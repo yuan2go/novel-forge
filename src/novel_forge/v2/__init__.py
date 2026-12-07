@@ -1,5 +1,3 @@
-"""CONSTRAINT: V2 story storage and deterministic guards are separately scoped."""
-
 from .blueprint import (
     BlueprintBuilder,
     BlueprintValidationError,

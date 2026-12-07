@@ -30,7 +30,7 @@ class ArchitectureManifestTests(unittest.TestCase):
             str(item["name"]): int(item["count"])
             for item in report["collections"]
         }
-        self.assertEqual(set(counts), {"architecture", "unit", "acceptance", "integration"})
+        self.assertEqual(set(counts), {"architecture", "unit", "acceptance", "integration", "v2-offline"})
         self.assertTrue(all(count > 0 for count in counts.values()))
         reality = report["reality"]
         self.assertEqual(
@@ -55,7 +55,7 @@ class ArchitectureManifestTests(unittest.TestCase):
     def test_ci_backend_job_installs_complete_qualification_dependencies(self) -> None:
         workflow = (ROOT / ".github/workflows/core-os-ci.yml").read_text(encoding="utf-8")
 
-        self.assertIn('python -m pip install -e ".[test,industrial]"', workflow)
+        self.assertIn('python -m pip install -e ".[test,industrial,ingestion]"', workflow)
 
 
 if __name__ == "__main__":

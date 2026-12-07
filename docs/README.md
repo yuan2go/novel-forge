@@ -4,6 +4,9 @@ Novel Forge documentation is a projection of executable repository facts. Source
 schema, migrations, runtime composition and tests outrank every sentence in this
 directory.
 
+Authors can start with [the V2.5+C quickstart](v2_quickstart.md). The Legacy V1
+workflow and Authority backend procedures remain in the platform documentation.
+
 The canonical prose set is intentionally limited to:
 
 - `README.md` — thin repository entry point.
@@ -12,6 +15,7 @@ The canonical prose set is intentionally limited to:
 - `docs/runtime-operations.md` — executable setup, migration, runtime and recovery
   procedures.
 - `docs/development.md` — repository, documentation, comment and validation rules.
+- `docs/v2_quickstart.md` — standalone V2 author workflow.
 
 `architecture/reality-evidence.json` is the separately governed machine-readable
 code-reality projection. It records capability topology, Authority ownership, narrative

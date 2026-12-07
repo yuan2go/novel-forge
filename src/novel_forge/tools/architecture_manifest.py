@@ -6,6 +6,7 @@ import argparse
 import importlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -91,7 +92,21 @@ def check_migrations(root: Path) -> dict[str, Any]:
         raise ValueError(f"migration head differs: expected {head!r}")
     if len({migration.down_revision for migration in MIGRATIONS[1:]}) != len(MIGRATIONS) - 1:
         raise ValueError("migration chain has multiple children for a revision")
-    return {"kind": "migrations", "checked": len(registered), "head": head}
+    bootstraps = manifest.get("standalone_schema_bootstraps", [])
+    for bootstrap in bootstraps:
+        path = root / bootstrap["path"]
+        schema = re.escape(bootstrap["schema"])
+        source = path.read_text(encoding="utf-8")
+        tables = re.findall(rf'(?m)^CREATE TABLE IF NOT EXISTS "{schema}"\.(\w+)\s*\(', source)
+        if (
+            not re.search(rf'(?m)^CREATE SCHEMA IF NOT EXISTS "{schema}";$', source)
+            or sorted(tables) != sorted(bootstrap["tables"])
+        ):
+            raise ValueError(f"standalone schema bootstrap differs: {bootstrap['path']}")
+    return {
+        "kind": "migrations", "checked": len(registered), "head": head,
+        "standalone_schema_bootstraps": len(bootstraps),
+    }
 
 
 def check_workers(root: Path) -> dict[str, Any]:
@@ -256,6 +271,25 @@ def check_console_scripts(root: Path) -> dict[str, Any]:
         raise ValueError("console script manifest and pyproject.toml differ")
     for target in expected.values():
         _callable_target(target)
+    entries = _load(root, "production-entry-manifest.yaml")
+    standalone = {item["name"]: item for item in entries.get("standalone_console_entries", [])}
+    expected_standalone = {
+        item["name"]: item["target"]
+        for item in manifest["console_scripts"]
+        if item["authority_mode"] == "standalone-postgresql"
+    }
+    if expected_standalone != {name: item["target"] for name, item in standalone.items()}:
+        raise ValueError("standalone production console entries differ")
+    for item in standalone.values():
+        module = item["target"].partition(":")[0]
+        if (
+            item["source"] != "src/" + module.replace(".", "/") + ".py"
+            or item["classification"] != "standalone-postgresql"
+            or item["dispatch"] != "local_cli"
+            or not (root / item["source"]).is_file()
+            or not (root / item["application_source"]).is_file()
+        ):
+            raise ValueError(f"invalid standalone console entry: {item['name']}")
     return {"kind": "console_scripts", "checked": len(expected), "items": sorted(expected)}
 
 

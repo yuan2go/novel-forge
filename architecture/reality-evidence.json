@@ -24,7 +24,8 @@
     "docs/README.md",
     "docs/current-system.md",
     "docs/runtime-operations.md",
-    "docs/development.md"
+    "docs/development.md",
+    "docs/v2_quickstart.md"
   ],
   "migration_head": "20261020_0237_preparation_cli_version_identity",
   "comment_policy": {
@@ -10755,7 +10756,7 @@
   "projection_source": {
     "authority": "EXECUTABLE_CODE",
     "identity_scope": "IMPLEMENTATION_TREE_IDENTITY_V3",
-    "implementation_tree_sha": "sha256:987215298f22299086844e42006dbab289dcc7847c2a457806b51afc65522779"
+    "implementation_tree_sha": "sha256:793e97cff36af5b274fe94d7055b8b876aeb824fb03cc93442f3eb20e34bcaee"
   },
   "role_definitions": {
     "AUTHORITY": "Owns a business decision and is the only writer of that state.",

@@ -20,6 +20,7 @@ from novel_forge.tools.backend_qualification_contract import (
     P0_PROOF_SCOPE,
     REQUIRED_GATE_ORDER,
 )
+from novel_forge.tools.documentation_reality import CANONICAL_DOCUMENTS
 from novel_forge.tools.pr_governance import validate_current_p0
 
 
@@ -146,7 +147,7 @@ class ReleaseRunEvidenceTests(unittest.TestCase):
             "status": "PASS",
             "tested_sha": SHA,
             "inventory_sha256": DIGEST,
-            "canonical_document_count": 5,
+            "canonical_document_count": len(CANONICAL_DOCUMENTS),
             "capability_count": 13,
             "source_comment_count": 1,
             "module_docstring_count": 1,

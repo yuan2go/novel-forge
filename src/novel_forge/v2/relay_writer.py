@@ -1,5 +1,3 @@
-"""INVARIANT: Each scene draft inherits the stored prose immediately before it."""
-
 import json
 import logging
 import re
@@ -29,7 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class SceneBoundaryReplayError(ValueError):
-    """CONSTRAINT: A scene candidate cannot introduce a verbatim replay of an adjacent scene."""
+    pass
 
 
 def _new_overlap(original: str, candidate: str, neighbor_head: str) -> int:
@@ -143,7 +141,6 @@ def _render_scene(
         if original is not None
         else ""
     )
-    # COMPATIBILITY: Existing custom prompt directories may still use the writer pair.
     prompt_name = (
         "scene_writer"
         if (prompts_dir / "scene_writer_system.md").is_file()
@@ -224,7 +221,6 @@ class SceneRelayWriter:
         from_scene_no: int = 1,
         use_skeleton: bool = True,
     ) -> list[SceneDraft]:
-        """Write in chapter order, with an optional resume point after a valid draft prefix."""
         plan = self._resolve_plan(book_id, chapter_no, plan)
         skeleton = self._resolve_skeleton(book_id, plan, use_skeleton=use_skeleton)
         if not 1 <= from_scene_no <= len(plan.scenes):
@@ -269,7 +265,6 @@ class SceneRelayWriter:
         use_skeleton: bool = True,
         expected_drafts: Sequence[SceneDraft] | None = None,
     ) -> SceneDraft:
-        """Save one revision, preserving neighbors for a boundary-constrained repair."""
         plan = self._resolve_plan(book_id, chapter_no, plan)
         if not 1 <= scene_no <= len(plan.scenes):
             raise ValueError("scene_no 必须指向本章场景。")
@@ -486,7 +481,6 @@ class SceneRelayWriter:
             except Exception as error:
                 if invalidate_following:
                     raise
-                # INVARIANT: A recorded call and saved local repair survive a missing gate span.
                 _LOGGER.warning(
                     "Could not record gate for scene repair %s/%s/%s (%s)",
                     book_id,

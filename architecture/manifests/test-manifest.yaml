@@ -4,9 +4,20 @@
     "tests/architecture",
     "tests/unit",
     "tests/acceptance",
-    "tests/integration"
+    "tests/integration",
+    "tests/v2"
   ],
   "classification_rules": [
+    {
+      "id": "v2-narrative-kernel-contracts",
+      "patterns": ["tests/v2/test_*.py"],
+      "classification": "CURRENT_RUNTIME_CONTRACT",
+      "owner": "v2-narrative-kernel",
+      "capability": "standalone-author-workflow",
+      "production_target": "src/novel_forge/v2/pipeline.py",
+      "qualification_role": "CURRENT_BUSINESS_SUPPORT",
+      "proof_ceiling": "CURRENT_CONTRACT_NO_REAL_PROVIDER"
+    },
     {
       "id": "working-selection-retired-main-checkpoint",
       "patterns": [

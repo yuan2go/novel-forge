@@ -127,6 +127,14 @@
       "qualification_invalidation": "IMPLEMENTATION_AND_QUALIFICATION"
     },
     {
+      "id": "v2-author-prompts",
+      "patterns": ["config/v2_lean/prompts/*.md", "config/v2_lean/style_anchor.md"],
+      "kind": "MODEL_INSTRUCTION",
+      "owner": "v2-narrative-kernel",
+      "consumer": "standalone-author-provider",
+      "qualification_invalidation": "IMPLEMENTATION_AND_QUALIFICATION"
+    },
+    {
       "id": "capability-pack-prompts",
       "patterns": [
         "config/capability_packs/artifacts/*.md"

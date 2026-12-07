@@ -30,6 +30,14 @@
       "allow_skips": false
     },
     {
+      "name": "v2-offline",
+      "paths": ["tests/v2"],
+      "classification": "BACKEND_NON_POSTGRESQL",
+      "complete_collection": true,
+      "allow_skips": false,
+      "exclude_marker": "postgres"
+    },
+    {
       "name": "integration",
       "paths": [
         "tests/integration"

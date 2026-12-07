@@ -1,5 +1,3 @@
-"""CONSTRAINT: Editorial warnings do not prevent chapter commits."""
-
 import json
 import logging
 import re

@@ -2,6 +2,16 @@
   "schema_version": "architecture-manifest.v1",
   "registry": "novel_forge.storage.migrations.versions:VERSION_MODULES",
   "head": "20261020_0237_preparation_cli_version_identity",
+  "standalone_schema_bootstraps": [
+    {
+      "path": "config/v2_lean/schema_postgres.sql",
+      "schema": "novel_forge_v2",
+      "tables": [
+        "book_blueprints", "chapter_artifacts", "chapter_plans", "chapter_skeletons",
+        "ledger_snapshots", "llm_traces", "scene_drafts", "volume_arc_freezes"
+      ]
+    }
+  ],
   "migration_ids": [
     "20260625_0001_initial_industrial_schema",
     "20260628_0002_query_and_release_indexes",

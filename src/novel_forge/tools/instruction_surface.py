@@ -134,11 +134,12 @@ def _discover_instruction_candidates(
     copilot = root / ".github/copilot-instructions.md"
     if copilot.is_file():
         discovered.add(copilot)
-    artifact_root = root / "config/capability_packs/artifacts"
-    if artifact_root.is_dir():
-        discovered.update(
-            path for path in artifact_root.rglob("*.md") if path.is_file()
-        )
+    for directory in ("config/capability_packs/artifacts", "config/v2_lean"):
+        artifact_root = root / directory
+        if artifact_root.is_dir():
+            discovered.update(
+                path for path in artifact_root.rglob("*.md") if path.is_file()
+            )
     for config_root in (
         root / "config/capability_packs",
         root / "config/proof_campaigns",

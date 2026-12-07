@@ -1,5 +1,3 @@
-"""CONSTRAINT: Preflight and prose scanning are deterministic and run offline."""
-
 import re
 from graphlib import CycleError, TopologicalSorter
 from typing import NamedTuple

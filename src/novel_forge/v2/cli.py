@@ -1,5 +1,3 @@
-"""CONSTRAINT: Local generation uses V2 traces; controlled environments require Provider admission."""
-
 import argparse
 import importlib
 import os
@@ -110,7 +108,6 @@ class _ProseResponse(BaseModel):
 
 
 class _JsonTransportClient:
-    """COMPATIBILITY: Existing OpenAI and DeepSeek transports return JSON objects."""
 
     def __init__(self, adapter: ExistingProviderLLMAdapter) -> None:
         self._adapter = adapter

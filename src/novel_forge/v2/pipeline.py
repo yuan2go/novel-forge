@@ -1,5 +1,3 @@
-"""INVARIANT: Only complete, fresh scene drafts can advance the V2 chapter ledger."""
-
 import json
 from collections import defaultdict
 from collections.abc import Callable
@@ -27,6 +25,7 @@ from .models import (
 )
 from .pacing import PacingObserver
 from .planner import ConflictPlanner
+from .prompts import DEFAULT_CONFIG as DEFAULT_CONFIG
 from .relay_writer import (
     SceneBoundaryReplayError,
     SceneRelayWriter,
@@ -36,7 +35,7 @@ from .skeleton_builder import SkeletonBuilder, skeleton_alignment_errors
 from .storage import SceneDraftConflictError, StoryStore
 from .validator import PreFlightValidator
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "config" / "v2_lean"
+
 _AUTO_REPAIR_SCENE_LIMIT = 2
 
 
@@ -231,7 +230,6 @@ class ChapterPipeline:
             raise LookupError("请先生成本章规划。")
         if plan.chapter_no != chapter_no:
             raise ValueError(f"规划章节号必须为 {chapter_no}。")
-        # COMPATIBILITY: A stored legacy plan can complete under the gate that admitted it.
         expected_mode = None
         expected_payoffs = () if plan == saved else None
         assembled = None
@@ -547,7 +545,6 @@ class ChapterPipeline:
         if repair is None and skeleton is not None:
             repair = AuditRepair()
         if repair is not None and (not reused_audit or repairing):
-            # WHY: Reuse completed editorial checks if polishing or extraction needs a retry.
             try:
                 self.store.save_chapter_artifact(
                     book_id,
@@ -701,7 +698,6 @@ def _read_accepted_rows(path: Path, book_id: str) -> dict[int, tuple[str, dict]]
             raise
         from runpy import run_path
 
-        # WORKAROUND: On Windows the package initializer requires POSIX locking; the read-only contract does not.
         contract = (
             Path(__file__).resolve().parents[1]
             / "modules"

@@ -59,6 +59,7 @@ industrial = [
 
 [project.scripts]
 novel-forge = "novel_forge.cli.authority:main"
+novel-forge-v2 = "novel_forge.v2.cli:main"
 novel-forge-migrate = "novel_forge.cli.migration:main"
 novel-forge-source-authority-worker = "novel_forge.workers.source_authority:cli"
 novel-forge-source-import-worker = "novel_forge.workers.source_import:main"
@@ -78,3 +79,5 @@ where = ["src"]
 
 [tool.setuptools.data-files]
 "share/novel-forge/config/execution_templates" = ["config/execution_templates/author_first.json"]
+"share/novel-forge/config/v2_lean" = ["config/v2_lean/schema_postgres.sql", "config/v2_lean/style_anchor.md"]
+"share/novel-forge/config/v2_lean/prompts" = ["config/v2_lean/prompts/*.md"]

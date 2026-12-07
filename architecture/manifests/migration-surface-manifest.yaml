@@ -4,6 +4,7 @@
   "runtime_registration": "FORBIDDEN",
   "production_import": "FORBIDDEN",
   "entrypoint": "novel-forge-migrate",
+  "standalone_schema_policy": "The novel_forge_v2 bootstrap is owned by the V2 store and listed separately in migration-manifest.yaml. It is outside the Authority migration registry and the Legacy import surface.",
   "retained_paths": [
     "src/novel_forge/cli/migration.py",
     "src/novel_forge/modules/legacy_migration/__init__.py",

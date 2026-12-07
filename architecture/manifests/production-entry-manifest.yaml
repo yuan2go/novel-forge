@@ -1,5 +1,15 @@
 {
   "schema_version": "architecture-manifest.v1",
+  "standalone_console_entries": [
+    {
+      "name": "novel-forge-v2",
+      "target": "novel_forge.v2.cli:main",
+      "source": "src/novel_forge/v2/cli.py",
+      "application_source": "src/novel_forge/v2/pipeline.py",
+      "classification": "standalone-postgresql",
+      "dispatch": "local_cli"
+    }
+  ],
   "entries": [
     {
       "name": "story_design.scope.reconcile",

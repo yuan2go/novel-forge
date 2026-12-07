@@ -1,5 +1,3 @@
-"""INVARIANT: Ledger snapshots and chapter plans use typed, serializable contracts."""
-
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator

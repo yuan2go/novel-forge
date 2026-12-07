@@ -1,5 +1,3 @@
-"""INVARIANT: Ledger deltas are derived from final prose before the chapter commit."""
-
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path

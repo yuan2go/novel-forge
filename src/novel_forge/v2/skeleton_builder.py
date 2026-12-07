@@ -1,5 +1,3 @@
-"""CONSTRAINT: One whole-chapter revision can address advisory skeleton findings."""
-
 import json
 import logging
 from pathlib import Path
@@ -271,7 +269,6 @@ class SkeletonBuilder:
                         suggestion="一次骨架修订未能取得可用结果，保留原骨架。",
                     )
                 )
-            # INVARIANT: These findings describe the input to revision, not verified residuals.
             issues = [
                 finding.model_copy(update={"severity": "warn"})
                 if finding.severity == "critical_continuity"

@@ -1,5 +1,3 @@
-"""CONSTRAINT: V2 stage context exposes only the frozen blueprint fields each stage needs."""
-
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,12 +18,11 @@ from .models import (
     VolumeBlueprint,
 )
 from .pacing import arc_emotions, arcs_for_chapter
+from .prompts import DEFAULT_CONFIG
 from .storage import StoryStore
 
 _HOOK_ORDER = {"immediate": 0, "arc": 1, "long_term": 2}
-_STYLE_ANCHOR = (
-    Path(__file__).resolve().parents[3] / "config" / "v2_lean" / "style_anchor.md"
-)
+_STYLE_ANCHOR = DEFAULT_CONFIG / "style_anchor.md"
 
 
 def frozen_blueprint_for_ledger(

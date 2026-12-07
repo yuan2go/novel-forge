@@ -27,6 +27,37 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+    group.addoption(
+        "--novel-forge-exclude-marker",
+        action="append",
+        default=[],
+        metavar="PATH:MARKER",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    exclusions = []
+    for value in config.getoption("--novel-forge-exclude-marker"):
+        path, separator, marker = value.rpartition(":")
+        if not separator or not path or not marker:
+            raise pytest.UsageError(f"Expected PATH:MARKER for exclusion, got {value!r}")
+        exclusions.append((config.rootpath / path, marker))
+    if not exclusions:
+        return
+    deselected = [
+        item
+        for item in items
+        if any(
+            item.path.is_relative_to(path) and item.get_closest_marker(marker)
+            for path, marker in exclusions
+        )
+    ]
+    if deselected:
+        excluded = set(deselected)
+        items[:] = [item for item in items if item not in excluded]
+        config.hook.pytest_deselected(items=deselected)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global FAILURE_REPORT_PATH
     COLLECTION_ERRORS.clear()
@@ -94,11 +125,12 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         if temporary_name:
             try:

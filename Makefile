@@ -155,7 +155,9 @@ p0-backend-list-gates:
 p0-backend-static: lint lint-authority lint-ratchet head-integrity-check architecture-manifests-check architecture-fitness-check sync-skills check-skills instruction-reality-check test-reality-check historical-reality-check proposal-lifecycle-check authority-compose-config-check
 
 p0-backend-qualification:
-	PYTHONPATH=$(PYTHONPATH) $(PYTHON) scripts/run_p0_backend_qualification.py --profile $(P0_PROFILE) --output "$(P0_EVIDENCE_DIR)/p0-backend-qualification-$$(git rev-parse HEAD).json"
+	@backup_dir=$$(mktemp -d) && \
+		NOVEL_FORGE_MIGRATION_BACKUP_DIR="$$backup_dir" PYTHONPATH=$(PYTHONPATH) \
+		$(PYTHON) scripts/run_p0_backend_qualification.py --profile $(P0_PROFILE) --output "$(P0_EVIDENCE_DIR)/p0-backend-qualification-$$(git rev-parse HEAD).json"
 
 api:
 	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m novel_forge.cli.authority serve-api

@@ -3,6 +3,18 @@
 Novel Forge is a local-first AI novel production runtime with PostgreSQL business
 authority, governed external effects, versioned artifacts and bounded workers.
 
+## Start writing with V2.5+C
+
+Use `novel-forge-v2` to freeze a blueprint, review chapter plans and skeletons, and
+export a manuscript from the PostgreSQL-backed narrative ledger.
+[Open the author quickstart](docs/v2_quickstart.md).
+
+## Legacy V1 author workflow and Authority backend
+
+The existing `novel-forge` author workflow remains available for established V1
+projects and historical reference. The Authority backend retains its existing CI
+and deployment procedures.
+
 Executable code, schema, migrations, runtime composition and tests are the only current
 system authority. Start with:
 
@@ -16,7 +28,7 @@ system authority. Start with:
 ```bash
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[test,industrial]'
+python -m pip install -e '.[test,industrial,ingestion]'
 make p0-backend-list-gates
 P0_PROFILE=local P0_EVIDENCE_DIR=/tmp/novel-forge-p0 \
   make p0-backend-qualification

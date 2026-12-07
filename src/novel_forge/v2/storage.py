@@ -1,5 +1,3 @@
-"""INVARIANT: The workspace is a projection of story records committed by the store."""
-
 import json
 import os
 import re
@@ -44,7 +42,7 @@ ConnectionFactory = Callable[[], ContextManager["Connection"]]
 
 
 class SceneDraftConflictError(RuntimeError):
-    """INVARIANT: Generated prose cannot commit against a changed relay context."""
+    pass
 
 
 def _check_draft_context(
@@ -531,7 +529,6 @@ class _WorkspaceStoryStore(ABC):
     ) -> None:
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
-        # INVARIANT: Both stores use a detached payload valid for JSONB.
         payload = json.loads(json.dumps(evidence, allow_nan=False))
         if not isinstance(payload, dict):
             raise ValueError("LLM trace evidence must be a JSON object")
@@ -561,10 +558,10 @@ class _WorkspaceStoryStore(ABC):
             entry = directory.lstat()
         except FileNotFoundError:
             return directory
-        # SECURITY: Reject links and Windows junctions without resolving a directory being created.
         if (
             stat.S_ISLNK(entry.st_mode)
-            or getattr(entry, "st_reparse_tag", None) == stat.IO_REPARSE_TAG_MOUNT_POINT
+            or getattr(entry, "st_reparse_tag", 0)
+            == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
         ):
             raise ValueError(
                 f"book_id must name its own workspace directory: {book_id!r}"
@@ -892,7 +889,6 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             )
 
     def get_scene_drafts(self, book_id: str, chapter_no: int) -> list[SceneDraft]:
-        """Return the latest revision of each scene in scene order, including stale drafts."""
         with self._lock:
             history = self._books.get(book_id)
             if history is None:
@@ -906,7 +902,6 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
     def mark_scenes_stale(
         self, book_id: str, chapter_no: int, from_scene_no: int
     ) -> None:
-        """Invalidate each latest revision from the given scene number onward."""
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
         if from_scene_no < 1:
@@ -1100,7 +1095,6 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
 
 
 class PostgresStoryStore(_WorkspaceStoryStore):
-    """CONSTRAINT: Install the isolated schema explicitly before storing story data."""
 
     def __init__(
         self,
@@ -1145,7 +1139,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
     @contextmanager
     def _connection(self) -> Iterator["Connection"]:
         with self._connection_factory() as db:
-            # INVARIANT: The store must own the transaction that commits before mirror I/O.
             if db.info.transaction_status != self._idle:
                 raise ValueError(
                     "connection factory must supply an idle PostgreSQL session"
@@ -1167,7 +1160,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
 
     @contextmanager
     def _book_connection(self, book_id: str) -> Iterator["Connection"]:
-        # INVARIANT: The same session orders database writes and their post-commit mirrors.
         params = (_BOOK_LOCK_NAMESPACE, f"{self.schema}:{book_id}")
         with self._connection() as db:
             try:
@@ -1632,7 +1624,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         )
 
     def get_scene_drafts(self, book_id: str, chapter_no: int) -> list[SceneDraft]:
-        """Return the latest revision of each scene in scene order, including stale drafts."""
         with self._connection() as db:
             return self._read_scene_drafts(db, book_id, chapter_no)
 
@@ -1656,7 +1647,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
     def mark_scenes_stale(
         self, book_id: str, chapter_no: int, from_scene_no: int
     ) -> None:
-        """Invalidate each latest revision from the given scene number onward."""
         self._book_directory(book_id)
         _check_chapter_no(chapter_no)
         if from_scene_no < 1:
@@ -1732,7 +1722,6 @@ class PostgresStoryStore(_WorkspaceStoryStore):
     ) -> None:
         payload = artifact.model_dump(mode="json")
         issues = payload["audit_issues"]
-        # COMPATIBILITY: The audit JSONB remains an array of issues readable by old decoders.
         if issues and artifact.auto_repair is not None:
             issues[0]["auto_repair"] = payload["auto_repair"]
         self._execute(

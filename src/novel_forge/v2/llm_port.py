@@ -1,5 +1,3 @@
-"""CONSTRAINT: Direct SDK transport is scoped to the local V2 story ledger."""
-
 from __future__ import annotations
 
 import json
@@ -171,7 +169,6 @@ class _CallTrace:
                     "latency_ms": response.latency_ms,
                 }
             )
-        # INVARIANT: An uncertain trace commit must not trigger a second write from the caller.
         self.recorded = True
         self.store.record_llm_trace(
             self.book_id,
@@ -348,8 +345,6 @@ def _max_tokens_override(provider: str, stage: str) -> int | None:
         keys.insert(0, "NOVEL_FORGE_V2_PLANNER_MAX_TOKENS")
     elif stage in {"continuity_audit", "plan_replay_check"}:
         keys.insert(0, "NOVEL_FORGE_V2_AUDITOR_MAX_TOKENS")
-    # CONSTRAINT: DeepSeek documents an API-wide maximum. OpenAI validates the
-    # selected model's output capacity for max_completion_tokens.
     api_limit = 393_216 if provider == "deepseek" else 2_147_483_647
     for key in keys:
         raw = os.environ.get(key, "").strip()
@@ -427,7 +422,6 @@ def _unsupported_temperature(error: Exception) -> bool:
 
 
 class ExistingProviderLLMAdapter:
-    """CONSTRAINT: Controlled callers supply an admitted request through the existing binder."""
 
     def __init__(
         self,
@@ -510,7 +504,6 @@ class ExistingProviderLLMAdapter:
                 timeout=transport._generation_timeout(),
             )
             return response.model_dump()
-        # COMPATIBILITY: The existing adapter owns the DeepSeek credential, HTTPS opener and timeout.
         request = Request(
             "https://api.deepseek.com/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

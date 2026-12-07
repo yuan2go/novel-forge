@@ -1,5 +1,3 @@
-"""INVARIANT: The V2 planner saves a candidate only after preflight passes."""
-
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass

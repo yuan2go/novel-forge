@@ -19,6 +19,9 @@ Classify hard constraints as `CURRENT_PROVEN_INVARIANT`, `CURRENT_RUNTIME_FACT`,
 `UNRESOLVED_DESIGN_CONSTRAINT`. Only a proven invariant may be treated as final
 architecture. Never rationalize an unresolved constant from its mere presence in code.
 
+For the standalone author workflow use the installed `novel-forge-v2` command and
+the quickstart in `docs/v2_quickstart.md`. Its PostgreSQL schema is `novel_forge_v2`.
+
 ## Runtime boundaries
 
 - PostgreSQL owns production business and execution facts.

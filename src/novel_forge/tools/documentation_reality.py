@@ -46,6 +46,7 @@ CANONICAL_DOCUMENTS = [
     "docs/current-system.md",
     "docs/runtime-operations.md",
     "docs/development.md",
+    "docs/v2_quickstart.md",
 ]
 DOCSTRING_PREFIXES = (
     "INVARIANT:",
@@ -1686,8 +1687,14 @@ def _validate_web_comments(root: Path, errors: list[str]) -> int:
 
 
 def _archive_comment_counts(root: Path, commit_sha: str) -> tuple[int, int, int, int]:
+    counted_roots = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", commit_sha, "--", "src", "scripts", "web"],
+        cwd=root, text=True, timeout=30,
+    ).splitlines()
+    if not counted_roots:
+        return 0, 0, 0, 0
     archived = subprocess.run(
-        ["git", "archive", "--format=tar", commit_sha],
+        ["git", "archive", "--format=tar", commit_sha, "--", *counted_roots],
         cwd=root,
         check=False,
         capture_output=True,

@@ -23,7 +23,7 @@ class BackendQualificationBoundaryTests(unittest.TestCase):
         docs = "\n".join(path.read_text(encoding="utf-8") for path in OPERATOR_DOCS)
 
         self.assertNotIn(".[dev]", docs)
-        self.assertIn(".[test,industrial]", docs)
+        self.assertIn(".[test,industrial,ingestion]", docs)
         self.assertIn("make p0-backend-qualification", docs)
         self.assertIn("Docker-assigned", docs)
         self.assertIn("typed `proof_scope`", docs)
@@ -51,6 +51,8 @@ class BackendQualificationBoundaryTests(unittest.TestCase):
         self.assertIn("scripts/run_p0_backend_qualification.py", recipe)
         self.assertIn("--profile $(P0_PROFILE)", recipe)
         self.assertIn("$(P0_EVIDENCE_DIR)", recipe)
+        self.assertIn("mktemp -d", recipe)
+        self.assertIn('NOVEL_FORGE_MIGRATION_BACKUP_DIR="$$backup_dir"', recipe)
         self.assertNotIn("npm", recipe)
         self.assertNotIn("55432", source)
 

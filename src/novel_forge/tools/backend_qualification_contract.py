@@ -148,6 +148,7 @@ class PytestCollectionContract:
     classification: str
     complete_collection: bool
     allow_skips: bool
+    exclude_marker: str = ""
 
 
 @dataclass(frozen=True)
@@ -270,6 +271,15 @@ def load_qualification_manifest(repo_root: Path) -> QualificationManifest:
             raise QualificationContractError(
                 f"PostgreSQL collection {name} cannot permit skips"
             )
+        exclude_marker = item.get("exclude_marker", "")
+        if not isinstance(exclude_marker, str) or (
+            exclude_marker
+            and (
+                classification != "BACKEND_NON_POSTGRESQL"
+                or re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", exclude_marker) is None
+            )
+        ):
+            raise QualificationContractError(f"invalid marker exclusion for {name}")
         collections.append(
             PytestCollectionContract(
                 name=name,
@@ -277,6 +287,7 @@ def load_qualification_manifest(repo_root: Path) -> QualificationManifest:
                 classification=classification,
                 complete_collection=complete_collection,
                 allow_skips=allow_skips,
+                exclude_marker=exclude_marker,
             )
         )
 
@@ -828,6 +839,12 @@ def _build_pytest_command(
         "-p",
         "novel_forge.tools.pytest_collection_evidence",
         f"--novel-forge-collection-report={collection_report}",
+        *(
+            f"--novel-forge-exclude-marker={path}:{contract.exclude_marker}"
+            for contract in contracts
+            if contract.exclude_marker
+            for path in contract.paths
+        ),
     ]
 
 

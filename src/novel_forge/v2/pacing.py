@@ -1,5 +1,3 @@
-"""CONSTRAINT: Pacing observations are deterministic advice over committed chapters."""
-
 from collections import Counter
 
 from .models import (

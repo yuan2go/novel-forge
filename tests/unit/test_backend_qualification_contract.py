@@ -12,6 +12,7 @@ from novel_forge.tools.backend_qualification_contract import (
     QualificationContractError,
     REQUIRED_GATE_ORDER,
     REQUIRED_SEMANTIC_SLICES,
+    build_backend_pytest_command,
     expected_migration_head,
     load_qualification_manifest,
     parse_junit_xml,
@@ -74,6 +75,7 @@ class BackendQualificationManifestTests(unittest.TestCase):
                 "architecture": "BACKEND_NON_POSTGRESQL",
                 "integration": "POSTGRESQL_REQUIRED",
                 "unit": "BACKEND_NON_POSTGRESQL",
+                "v2-offline": "BACKEND_NON_POSTGRESQL",
             },
         )
         integration = next(
@@ -81,6 +83,23 @@ class BackendQualificationManifestTests(unittest.TestCase):
         )
         self.assertTrue(integration["complete_collection"])
         self.assertEqual(integration["source_file_count"], integration["collected_file_count"])
+
+    def test_offline_selection_excludes_postgres_only_in_v2(self) -> None:
+        contracts = tuple(
+            item for item in load_qualification_manifest(ROOT).pytest_collections
+            if item.classification == "BACKEND_NON_POSTGRESQL"
+        )
+        command = build_backend_pytest_command(
+            contracts=contracts,
+            python="python",
+            junit_xml=ROOT / "junit.xml",
+            collection_report=ROOT / "collection.json",
+        )
+        self.assertIn("tests/v2", command)
+        self.assertEqual(
+            [arg for arg in command if arg.startswith("--novel-forge-exclude-marker")],
+            ["--novel-forge-exclude-marker=tests/v2:postgres"],
+        )
 
     def test_junit_xml_is_the_authority_for_test_counts_and_duration(self) -> None:
         with TemporaryDirectory() as temporary:

@@ -26,7 +26,7 @@ class CoreOsCharacterizationTests(unittest.TestCase):
 
         self.assertEqual(backend["name"], "Repository PR Governance")
         self.assertNotIn("needs", backend)
-        self.assertIn('python -m pip install -e ".[test,industrial]"', commands)
+        self.assertIn('python -m pip install -e ".[test,industrial,ingestion]"', commands)
         self.assertIn("make pr-governance", commands)
         from novel_forge.tools.head_integrity import _pr_gate_delegates_to_p0
         self.assertTrue(_pr_gate_delegates_to_p0(ROOT))

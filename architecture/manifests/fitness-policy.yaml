@@ -85,7 +85,8 @@
   "provider_direct_call_allowlist": [
     "src/novel_forge/modules/provider_control",
     "src/novel_forge/modules/production_execution",
-    "src/novel_forge/model_adapters"
+    "src/novel_forge/model_adapters",
+    "src/novel_forge/v2/llm_port.py"
   ],
   "repository_boundary_rules": [
     {
