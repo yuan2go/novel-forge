@@ -198,6 +198,89 @@ def test_finalize_patches_two_ranked_scenes_and_feeds_reassembled_raw_to_polish(
     assert store.get_scene_draft(BOOK, 1, 2, version=1).prose == second
 
 
+def test_finalize_keeps_predecessor_when_local_patch_copies_successor(tmp_path):
+    opening = (
+        "阿澄扶着锈栏杆绕到沉箱背面。小季掀开箱盖，拧松铜扣，把卡住锁孔的断钥匙拨了出来。"
+        "她等潮水从靴边退下去，才从箱底拈出一张湿漉漉的寄存单。纸角贴着掌心，蓝色的日期还没全洇开。"
+        "第三个字被旧油封住，她用衣角轻轻擦了一下。"
+    )
+    first, second, third = (
+        "她从闸边回来。",
+        "守门人先松开绳结。",
+        "小季捧着钥匙走到沉箱旁。",
+    )
+    fourth = opening + "\n\n她认出寄存人的笔迹，把单子交给小季。"
+    store = prepare_finalize(tmp_path, (first, second, third, fourth))
+    plan = store.get_latest_plan(BOOK, 1)
+    store.save_plan(
+        BOOK,
+        plan.model_copy(
+            update={
+                "scenes": [
+                    *plan.scenes,
+                    plan.scenes[-1].model_copy(update={"scene_no": 4}),
+                ]
+            }
+        ),
+    )
+    revised_second = "守门人解开锁链，把绳子收回腰上。"
+    copied_third = "\n\n".join((opening[:47], opening[47:], "她收起铜扣。"))
+    expected_raw = "\n\n".join((first, revised_second, third, fourth))
+    issues = [
+        continuity_issue(4, "寄存单编号"),
+        continuity_issue(3, "补足开箱前的站位"),
+        continuity_issue(2, "腰间绳子的位置"),
+    ]
+    replay_warning = AuditIssue(
+        severity="critical_continuity",
+        category="boundary_replay",
+        scene_no=4,
+        excerpt="锁已经松了，她又把钥匙插进同一把锁。",
+        suggestion="保留打开箱盖的动作，删掉第二次试钥匙。",
+    )
+    fake = FakeLLMClient(
+        [
+            audit_report(*issues),
+            revised_second,
+            copied_third,
+            audit_report(replay_warning),
+            expected_raw,
+            LedgerPatch().model_dump_json(),
+        ]
+    )
+
+    assert ChapterPipeline(store, fake).finalize(BOOK, 1).current_chapter == 1
+    assert [call[-1] for call in fake.calls] == [
+        "continuity_audit",
+        "scene_patching",
+        "scene_patching",
+        "continuity_audit",
+        "prose_polishing",
+        "delta_extraction",
+    ]
+    assert opening in fake.calls[2][1]
+    assert expected_raw in fake.calls[-2][1] and expected_raw in fake.calls[-1][1]
+    assert replay_warning.excerpt in fake.calls[-2][1]
+    assert replay_warning.suggestion in fake.calls[-2][1]
+    assert replay_warning.suggestion not in fake.calls[-1][1]
+    artifact = store.get_chapter_artifact(BOOK, 1)
+    assert artifact.raw_prose == artifact.polished_prose == expected_raw
+    assert artifact.raw_prose.count("小季掀开箱盖") == 1
+    assert artifact.auto_repair.auto_patched_scenes == [2]
+    assert [(i.category, i.scene_no) for i in artifact.auto_repair.warnings] == [
+        ("scene_limit", 4),
+        ("following_scene_replay", 3),
+        ("boundary_replay", 4),
+    ]
+    assert [draft.version for draft in store.get_scene_drafts(BOOK, 1)] == [1, 2, 1, 1]
+    assert any(
+        record.evidence.get("reason") == "following_scene_replay"
+        and record.evidence["following_scene_no"] == 4
+        and record.evidence["replayed_chars"] >= len(opening)
+        for record in store._traces.values()
+    )
+
+
 @pytest.mark.parametrize("command", ["finalize", "run"])
 def test_cli_opt_out_keeps_audit_and_reports_stage_tokens(tmp_path, capsys, command):
     scenes = ["场景一", "场景二", "场景三"]
