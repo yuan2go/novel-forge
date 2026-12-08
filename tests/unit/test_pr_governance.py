@@ -118,8 +118,16 @@ def test_dirty_worktree_and_short_base_cannot_receive_pass(
         plan_pr_governance(root, base_sha=base_sha)
 
 
+@pytest.mark.parametrize(
+    "evidence_path",
+    [
+        "architecture/live-evidence/provider.json",
+        "archive/v1-legacy/evidence/real-provider-qualification-example.json",
+    ],
+)
 def test_provider_evidence_becomes_stale_on_instruction_identity_change(
     repository: tuple[Path, str],
+    evidence_path: str,
 ) -> None:
     root, base_sha = repository
     identity = build_git_implementation_tree_identity(root, base_sha)[
@@ -127,7 +135,7 @@ def test_provider_evidence_becomes_stale_on_instruction_identity_change(
     ]
     _write(
         root,
-        "architecture/live-evidence/provider.json",
+        evidence_path,
         json.dumps(
             {
                 "evidence_class": "real_provider_runtime_qualification",

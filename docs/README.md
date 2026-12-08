@@ -38,6 +38,7 @@ status. `NOT_IMPLEMENTED` is invalid once implementation evidence exists. The in
 lifecycle record binds the reviewed source baseline and unresolved decisions or work;
 terminal proposals must be projected where applicable and deleted.
 
-Historical audit exports under `reports/audits/` are evidence snapshots and proposals,
-not additional canonical docs. Their frozen source SHA and evidence ceiling must be
-kept separate from subsequent implementation and validation.
+Historical audit exports are available at their frozen Git revisions or in local
+evidence workspaces. Their frozen source SHA and evidence ceiling govern subsequent
+use. The repository retains cited legacy evidence under `archive/v1-legacy/evidence/`
+and canonical P0 reports under `architecture/evidence/`.

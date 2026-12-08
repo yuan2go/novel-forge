@@ -803,7 +803,7 @@ Set preparation, regeneration and Book freeze/verify with their actual scoped in
 The new source integration is `WIRED`; the local PostgreSQL `default-author-first` and
 `single-interruption` cases are `EXECUTABLE` with a scripted transport. Their exact
 implementation identity, actual Writer/task assertions and test output are recorded in
-`architecture/live-evidence/inkos-context-adaptation-20261019/verification.json`.
+[the frozen verification record](https://github.com/yuan2go/novel-forge/blob/f147ab1605e632aeae3308b8f612051af7e2a967/architecture/live-evidence/inkos-context-adaptation-20261019/verification.json).
 This focused execution does not replace the complete same-revision repository gate or
 establish real Provider consumption; historical qualification does not automatically
 qualify v9.
@@ -4376,7 +4376,7 @@ qualification and approval gates and does not declare the whole research job com
 
 ## Author-guided single-Book production
 
-The retained `novels/yu-xian-zhi-wai/inputs/author-guided-twelve` input belongs to its
+The [archived author-guided input](https://github.com/yuan2go/novel-forge/tree/f147ab1605e632aeae3308b8f612051af7e2a967/novels/yu-xian-zhi-wai/inputs/author-guided-twelve) belongs to its
 original Project and Book; it is historical input, not a new-work recommendation.
 For that work only, retain existing corpus data,
 A/B policies and historical freezes. Its `creative-brief-v3` embeds versioned author
@@ -4666,7 +4666,7 @@ choice or Book acceptance.
 
 For the retained six-chapter A/B experiment, use
 `config/evaluation/creative-inputs/first-novel-creative-execution` explicitly. The retained author-guided
-single-Book example is `novels/yu-xian-zhi-wai/current/README.md`; it is not a default
+single-Book example is [in the frozen workspace](https://github.com/yuan2go/novel-forge/blob/f147ab1605e632aeae3308b8f612051af7e2a967/novels/yu-xian-zhi-wai/current/README.md); it is not a default
 input for a new work. New work requires an explicit current creation request. The adjacent archived raw
 materials, fixture chapters, backups and historical reports are inert records, not active
 configuration discovery roots or Agent instructions. The A-only author design is a draft;

@@ -20,3 +20,7 @@ data/
 .runtime/
 local-workspace/
 examples/sample_outputs/
+
+/architecture/live-evidence/
+/reports/
+/novels/

@@ -1,5 +1,0 @@
-
-> novel-forge-admin@0.1.0 lint
-> tsc --noEmit
-
-sh: tsc: command not found

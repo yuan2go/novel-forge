@@ -1,8 +1,0 @@
-{
-  "$id": "schema:execution-output:agent-workspace-execute:v1",
-  "additionalProperties": true,
-  "required": [
-    "message"
-  ],
-  "type": "object"
-}

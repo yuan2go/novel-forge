@@ -330,7 +330,7 @@ Planning and Chapter owners. The default author-first and single-interruption pa
 `EXECUTABLE` in local PostgreSQL with a scripted transport: both completed eight chapters,
 editing, export and recovery, and the default path verified the same frozen task in the
 actual Writer input. The source-bound record is
-`architecture/live-evidence/inkos-context-adaptation-20261019/verification.json`.
+[the frozen verification record](https://github.com/yuan2go/novel-forge/blob/f147ab1605e632aeae3308b8f612051af7e2a967/architecture/live-evidence/inkos-context-adaptation-20261019/verification.json).
 This evidence does not establish full repository `QUALIFIED` status, real Provider
 consumption or literary improvement. The integration adds no new database, LLM role or
 state owner.
@@ -1249,7 +1249,7 @@ controllable service candidate, representative workload and performance targets 
 an isolated benchmark may precede formal production integration. The narrow design is
 in [runtime operations](runtime-operations.md#isolated-chunked-prefill-benchmark-design).
 Performance benefit remains unproven; benchmarking is not a new novel-production gate.
-Frozen selection evidence is in [the endpoint audit](../reports/audits/2026-10-07-chunked-prefill-provider-boundary.md).
+Frozen selection evidence is in [the endpoint audit](https://github.com/yuan2go/novel-forge/blob/f147ab1605e632aeae3308b8f612051af7e2a967/reports/audits/2026-10-07-chunked-prefill-provider-boundary.md).
 
 Historical creative-provider campaigns select an immutable allocation plan and append explicit
 operator phase grants through the existing versioned runtime policy mechanism. Command
@@ -1789,7 +1789,7 @@ Pack identity, preparation stage and immutable hashes; it grants no Provider-sen
 new result authority. Other outputs refuse.
 The registration transaction appends the source terminal transition; its failed Attempt
 and prior history remain unchanged. Native migration and registration have bounded
-evidence in `architecture/live-evidence/author-first-owned-recovery-5f5abbcb/`;
+evidence in [the frozen recovery record](https://github.com/yuan2go/novel-forge/tree/f147ab1605e632aeae3308b8f612051af7e2a967/architecture/live-evidence/author-first-owned-recovery-5f5abbcb).
 automatic successor receipt consumption and end-to-end qualification remain pending.
 Registration v10 and migration231 add the exact failed-main pre-submit handoff. The
 single failed Dispatch must retain the Corpus traversal-bound diagnostic, explicit
@@ -1809,7 +1809,7 @@ the original failed Effect, Attempt, Dispatch and unknown usage intact. Missing 
 changed proof, live submission rights and current writing UNKNOWN still refuse. Policy
 adoption retains its global checks. Focused PostgreSQL checks exercise these boundaries. Bounded native saved-revision
 selection, unchanged historical records and ordinary pause/resume evidence is retained
-in `architecture/live-evidence/author-first-working-selection-9e289b4b/`. Whole-chain
+in [the frozen working-selection record](https://github.com/yuan2go/novel-forge/tree/f147ab1605e632aeae3308b8f612051af7e2a967/architecture/live-evidence/author-first-working-selection-9e289b4b). Whole-chain
 production and literary qualifications remain incomplete.
 Routing observation lookup currently scans large asset JSON before matching its stage
 and model cohort; native statement-timeout failures have exposed this scaling gap.
@@ -1821,7 +1821,7 @@ saved before the query must retain the original content hash and validated bytes
 current Book frontier, input snapshot, original actor and released submission rights
 remain required; the successful prior control receipt binds every retained preparation
 item. Native migration and exact-query preservation have bounded execution evidence
-in `architecture/live-evidence/author-first-owned-recovery-5f5abbcb/`. Successor receipt
+in [the frozen recovery record](https://github.com/yuan2go/novel-forge/tree/f147ab1605e632aeae3308b8f612051af7e2a967/architecture/live-evidence/author-first-owned-recovery-5f5abbcb). Successor receipt
 consumption and end-to-end qualification remain pending.
 The existing 200-row boundary, sample eligibility, retry attribution and quality authority
 must remain unchanged.
@@ -2758,7 +2758,7 @@ calibration decisions, plus routed overflow/reconstruction/recovery on the exist
 Chapter/Context/Kernel owners. Formal author-to-next-unit verification follows those
 repairs in an isolated instance. Controlled Provider evidence is `MOCK_E2E`; real
 Provider, literary quality and production operation require separate evidence.
-Historical reports under `reports/audits/` bind their own snapshots and do not assert
+Historical audit reports bind their own snapshots and do not assert
 current-main readiness or grant execution permission.
 
 

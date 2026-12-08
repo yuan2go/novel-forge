@@ -1368,7 +1368,7 @@
       },
       "qualification_evidence": [
         {
-          "path": "architecture/live-evidence/real-provider-qualification-45e901b2422b5f17dd70004cb186ff1e19155743.json",
+          "path": "archive/v1-legacy/evidence/real-provider-qualification-45e901b2422b5f17dd70004cb186ff1e19155743.json",
           "locator": "\"result\": \"PASS\""
         },
         {
@@ -1662,7 +1662,7 @@
       "failed": 0,
       "qualification_evidence": [
         {
-          "path": "architecture/live-evidence/real-provider-qualification-d978a35584e8c6784ac141f6ff69495fb123ea07.json",
+          "path": "archive/v1-legacy/evidence/real-provider-qualification-d978a35584e8c6784ac141f6ff69495fb123ea07.json",
           "locator": "\"REAL_PROVIDER_QUALIFIED\": true"
         },
         {
@@ -3118,7 +3118,7 @@
           "locator": "\"tested_sha\": \"8e43eb27db57b321becf07d95542eec9e9017ffb\""
         },
         {
-          "path": "architecture/live-evidence/narrative-reality-engineering-8e43eb27db57b321becf07d95542eec9e9017ffb/production-wiring-observation.json",
+          "path": "archive/v1-legacy/evidence/narrative-reality-engineering-8e43eb27db57b321becf07d95542eec9e9017ffb/production-wiring-observation.json",
           "locator": "\"tested_sha\": \"8e43eb27db57b321becf07d95542eec9e9017ffb\""
         }
       ]
@@ -3515,7 +3515,7 @@
           "locator": "\"tested_sha\": \"27ed5d5e14f9b6bd5f256a096532a6733ad524d3\""
         },
         {
-          "path": "architecture/live-evidence/narrative-reality-engineering-27ed5d5e14f9b6bd5f256a096532a6733ad524d3/production-wiring-observation.json",
+          "path": "archive/v1-legacy/evidence/narrative-reality-engineering-27ed5d5e14f9b6bd5f256a096532a6733ad524d3/production-wiring-observation.json",
           "locator": "\"tested_sha\": \"27ed5d5e14f9b6bd5f256a096532a6733ad524d3\""
         }
       ]
@@ -3912,7 +3912,7 @@
           "locator": "\"tested_sha\": \"15f6d5e385c57c282e16e8c10932c646eec99db7\""
         },
         {
-          "path": "architecture/live-evidence/world-causal-resume-15f6d5e385c57c282e16e8c10932c646eec99db7/production-wiring-observation.json",
+          "path": "archive/v1-legacy/evidence/world-causal-resume-15f6d5e385c57c282e16e8c10932c646eec99db7/production-wiring-observation.json",
           "locator": "\"tested_sha\": \"15f6d5e385c57c282e16e8c10932c646eec99db7\""
         }
       ]
@@ -4333,7 +4333,7 @@
           "locator": "\"tested_sha\": \"23346cda84e9d2d8df62d75b55e2ba0f0f102799\""
         },
         {
-          "path": "architecture/live-evidence/creative-grounded-23346cda84e9d2d8df62d75b55e2ba0f0f102799/production-wiring-observation.json",
+          "path": "archive/v1-legacy/evidence/creative-grounded-23346cda84e9d2d8df62d75b55e2ba0f0f102799/production-wiring-observation.json",
           "locator": "\"tested_sha\": \"23346cda84e9d2d8df62d75b55e2ba0f0f102799\""
         }
       ]
@@ -10634,7 +10634,7 @@
       "value": false,
       "evidence": [
         {
-          "path": "architecture/live-evidence/real-provider-qualification-45e901b2422b5f17dd70004cb186ff1e19155743.json",
+          "path": "archive/v1-legacy/evidence/real-provider-qualification-45e901b2422b5f17dd70004cb186ff1e19155743.json",
           "locator": "\"CHAPTER_ACCEPTED_ACTUAL\""
         }
       ]
@@ -10756,7 +10756,7 @@
   "projection_source": {
     "authority": "EXECUTABLE_CODE",
     "identity_scope": "IMPLEMENTATION_TREE_IDENTITY_V3",
-    "implementation_tree_sha": "sha256:868f8e50be8b5a96d18a81f9178d7ad318703999f34ebc4404b3c1237794233b"
+    "implementation_tree_sha": "sha256:689e6618c6b8481672dc8613c673da887aacf26a602602beb9a3382836d4b942"
   },
   "role_definitions": {
     "AUTHORITY": "Owns a business decision and is the only writer of that state.",

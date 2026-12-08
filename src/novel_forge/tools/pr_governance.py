@@ -59,8 +59,15 @@ def plan_pr_governance(repo_root: str | Path, *, base_sha: str) -> dict[str, Any
         for path in base_records.keys() | head_records.keys()
         if base_records.get(path) != head_records.get(path)
     )
+    evidence_paths = {
+        path.name: path for path in (root / "architecture/live-evidence").glob("*.json")
+    }
+    evidence_paths.update(
+        (path.name, path)
+        for path in (root / "archive/v1-legacy/evidence").glob("real-provider-qualification-*.json")
+    )
     provider_evidence = []
-    for path in sorted((root / "architecture/live-evidence").glob("*.json")):
+    for path in sorted(evidence_paths.values()):
         evidence = json.loads(path.read_text(encoding="utf-8"))
         if evidence.get("evidence_class") != "real_provider_runtime_qualification":
             continue
