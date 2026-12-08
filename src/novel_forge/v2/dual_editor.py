@@ -16,6 +16,7 @@ from .llm_port import (
 )
 from .models import CLOSURE_MODES, AuditIssue, ChapterPlan, StateLedger
 from .prompts import DEFAULT_PROMPTS, render_prompt
+from .tic_guard import render_dynamic_banlist
 from .storage import StoryStore
 from .validator import ClicheScanner
 
@@ -122,6 +123,11 @@ class ProsePolisher:
                 residual_warnings
             )
             warnings += "\n核对原文并局部修正仍存在的问题，保留其余事实和情节。"
+        banlist = render_dynamic_banlist(
+            ContextAssembler(self._store).build_dynamic_banlist(
+                book_id, plan.chapter_no
+            )
+        )
         system, user = render_prompt(
             self._prompts_dir,
             "polisher",
@@ -129,9 +135,14 @@ class ProsePolisher:
             notes=notes,
             residual_warnings=warnings,
             prose=raw_prose,
+            dynamic_banlist=banlist,
         )
         if warnings and warnings not in user:
             user += warnings
+        if banlist and banlist not in user:
+            user += banlist
+        if any(scene.pov_char_id is not None for scene in plan.scenes):
+            system += "\n精修保留各场锁定视角，仅写视角人物可知的事实与内心。"
         if plan.chapter_mode in CLOSURE_MODES:
             system += "\n本章收官。保留清算动作及其代价，结尾保留余韵，禁止增加新危机。"
             user += "\n\n## 收官必兑现清单\n" + "\n".join(
@@ -213,6 +224,7 @@ class ContinuityAuditor:
                     "优先核对物理归属、时间线、世界规则、真相禁泄及收官清单，合并重复问题。"
                     "逐项给出场号、类别和严重性。原文短引与一句修订建议各控制在30字以内。"
                     "漏兑现的收官事项标 critical_continuity，类别写收官未兑现。"
+                    "视角越界标 critical_continuity，类别写 pov_boundary。"
                     "无问题返回空 issues。直接输出完整 Schema JSON，省略解释。" + focus
                 ),
                 metadata=metadata,

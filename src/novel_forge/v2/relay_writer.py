@@ -17,6 +17,7 @@ from .models import (
     SceneSkeleton,
 )
 from .prompts import DEFAULT_PROMPTS, render_prompt
+from .tic_guard import render_dynamic_banlist
 from .skeleton_builder import skeleton_alignment_errors
 from .storage import SceneDraftConflictError, StoryStore
 
@@ -104,6 +105,8 @@ def _render_scene(
         scene_input["frozen_blueprint"] = context.blueprint_slice
     if context.prop_table:
         scene_input.update(context.prop_table)
+    if context.continuity_slice:
+        scene_input.update(context.continuity_slice)
     if locked_scene is not None:
         scene_input["locked_physical_script"] = locked_scene.model_dump(mode="json")
     boundary = ""
@@ -146,6 +149,11 @@ def _render_scene(
         if (prompts_dir / "scene_writer_system.md").is_file()
         else "writer"
     )
+    banlist = (
+        render_dynamic_banlist(context.dynamic_banlist)
+        if context.dynamic_banlist
+        else ""
+    )
     system, user = render_prompt(
         prompts_dir,
         prompt_name,
@@ -157,8 +165,12 @@ def _render_scene(
         ending=ending,
         revision=revision,
         skeleton_boundary=boundary,
+        dynamic_banlist=banlist,
     )
-    return system, user if not boundary or boundary in user else user + boundary
+    for block in (boundary, banlist):
+        if block and block not in user:
+            user += block
+    return system, user
 
 
 class SceneRelayWriter:

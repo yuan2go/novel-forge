@@ -26,6 +26,7 @@ from .models import (
     ChapterArtifact,
     ChapterPlan,
     ChapterSkeleton,
+    EntityEventRecord,
     ChapterStatus,
     FrozenBlueprintManifest,
     PacingObservation,
@@ -150,7 +151,22 @@ class StoryStore(Protocol):
         artifact: ChapterArtifact,
         *,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        entity_events: Sequence[EntityEventRecord] = (),
     ) -> None: ...
+    def save_entity_events(
+        self, book_id: str, events: list[EntityEventRecord]
+    ) -> None: ...
+    def query_entity_history(
+        self,
+        book_id: str,
+        entity_type: str,
+        entity_id: str,
+        limit: int = 3,
+        before_chapter: int | None = None,
+    ) -> list[EntityEventRecord]: ...
+    def list_recent_final_prose(
+        self, book_id: str, before_chapter: int, limit: int = 8
+    ) -> list[tuple[int, str]]: ...
     def get_chapter_artifact(
         self, book_id: str, chapter_no: int
     ) -> ChapterArtifact | None: ...
@@ -181,6 +197,7 @@ _MIRROR_NAME = re.compile(
 _BOOK_LOCK_NAMESPACE = 0x4E465632
 _SCHEMA_LOCK_NAMESPACE = 0x4E465633
 _ROLLBACK_TABLES = (
+    "entity_event_index",
     "ledger_snapshots",
     "chapter_plans",
     "chapter_skeletons",
@@ -276,6 +293,21 @@ CREATE TABLE IF NOT EXISTS {schema}.volume_arc_freezes (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (book_id, volume_no, freeze_id)
 );
+
+CREATE TABLE IF NOT EXISTS {schema}.entity_event_index (
+    book_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    chapter_no INT NOT NULL,
+    entity_name TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    state_snapshot_json JSONB NOT NULL,
+    prose_excerpt TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, entity_type, entity_id, chapter_no)
+);
+CREATE INDEX IF NOT EXISTS idx_v2_entity_event_lookup
+    ON {schema}.entity_event_index (book_id, entity_type, entity_id, chapter_no DESC);
 
 ALTER TABLE {schema}.ledger_snapshots
     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -558,11 +590,9 @@ class _WorkspaceStoryStore(ABC):
             entry = directory.lstat()
         except FileNotFoundError:
             return directory
-        if (
-            stat.S_ISLNK(entry.st_mode)
-            or getattr(entry, "st_reparse_tag", 0)
-            == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
-        ):
+        if stat.S_ISLNK(entry.st_mode) or getattr(
+            entry, "st_reparse_tag", 0
+        ) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1):
             raise ValueError(
                 f"book_id must name its own workspace directory: {book_id!r}"
             )
@@ -639,6 +669,9 @@ class _BookHistory:
     plans: dict[int, list[_PlanRevision]] = field(default_factory=dict)
     drafts: dict[tuple[int, int], list[SceneDraft]] = field(default_factory=dict)
     artifacts: dict[int, ChapterArtifact] = field(default_factory=dict)
+    entity_events: dict[tuple[str, str, int], EntityEventRecord] = field(
+        default_factory=dict
+    )
 
 
 class InMemoryStoryStore(_WorkspaceStoryStore):
@@ -967,12 +1000,16 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
         artifact: ChapterArtifact,
         *,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        entity_events: Sequence[EntityEventRecord] = (),
     ) -> None:
         _validate_chapter_commit(previous, ledger, artifact)
         book_id, chapter_no = ledger.book_id, ledger.current_chapter
+        if any(event.chapter_no != chapter_no for event in entity_events):
+            raise ValueError("Entity events must belong to the committed chapter")
         directory = self._book_directory(book_id)
         snapshot = ledger.model_copy(deep=True)
         record = artifact.model_copy(deep=True)
+        events = self._copy_entity_events(entity_events)
         with self._lock:
             if self.get_ledger(book_id) != previous:
                 raise SceneDraftConflictError(
@@ -987,6 +1024,7 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
             history = self._books[book_id]
             history.ledgers[chapter_no] = snapshot
             history.artifacts[chapter_no] = record
+            history.entity_events.update(events)
             self._publish(
                 directory,
                 chapter_no,
@@ -998,6 +1036,63 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                     "committed_ledger": _json_mirror(snapshot),
                 },
             )
+
+    @staticmethod
+    def _copy_entity_events(
+        events: Sequence[EntityEventRecord],
+    ) -> dict[tuple[str, str, int], EntityEventRecord]:
+        return {
+            (event.entity_type, event.entity_id, event.chapter_no): event.model_copy(
+                deep=True
+            )
+            for event in events
+        }
+
+    def save_entity_events(self, book_id: str, events: list[EntityEventRecord]) -> None:
+        records = self._copy_entity_events(events)
+        with self._lock:
+            self._books.setdefault(book_id, _BookHistory()).entity_events.update(
+                records
+            )
+
+    def query_entity_history(
+        self,
+        book_id: str,
+        entity_type: str,
+        entity_id: str,
+        limit: int = 3,
+        before_chapter: int | None = None,
+    ) -> list[EntityEventRecord]:
+        with self._lock:
+            history = self._books.get(book_id)
+            if history is None or limit <= 0:
+                return []
+            events = (
+                value
+                for (kind, key, number), value in history.entity_events.items()
+                if kind == entity_type
+                and key == entity_id
+                and (before_chapter is None or number < before_chapter)
+            )
+            return [
+                event.model_copy(deep=True)
+                for event in sorted(events, key=lambda event: -event.chapter_no)[:limit]
+            ]
+
+    def list_recent_final_prose(
+        self, book_id: str, before_chapter: int, limit: int = 8
+    ) -> list[tuple[int, str]]:
+        with self._lock:
+            history = self._books.get(book_id)
+            if history is None or limit <= 0:
+                return []
+            return [
+                (number, artifact.polished_prose)
+                for number, artifact in sorted(history.artifacts.items(), reverse=True)
+                if number < before_chapter
+                and artifact.status == "committed"
+                and artifact.polished_prose is not None
+            ][:limit]
 
     def get_chapter_artifact(
         self, book_id: str, chapter_no: int
@@ -1075,6 +1170,11 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
                         for key, value in history.artifacts.items()
                         if key <= chapter_no
                     },
+                    entity_events={
+                        key: value
+                        for key, value in history.entity_events.items()
+                        if key[2] <= chapter_no
+                    },
                 )
             self._traces = retained_traces
             self._remove_future_mirrors(directory, chapter_no)
@@ -1095,7 +1195,6 @@ class InMemoryStoryStore(_WorkspaceStoryStore):
 
 
 class PostgresStoryStore(_WorkspaceStoryStore):
-
     def __init__(
         self,
         dsn_or_conn_factory: str | ConnectionFactory | None,
@@ -1755,9 +1854,12 @@ class PostgresStoryStore(_WorkspaceStoryStore):
         artifact: ChapterArtifact,
         *,
         expected_drafts: Sequence[SceneDraft] | None = None,
+        entity_events: Sequence[EntityEventRecord] = (),
     ) -> None:
         _validate_chapter_commit(previous, ledger, artifact)
         book_id, chapter_no = ledger.book_id, ledger.current_chapter
+        if any(event.chapter_no != chapter_no for event in entity_events):
+            raise ValueError("Entity events must belong to the committed chapter")
         directory = self._book_directory(book_id)
         with self._book_connection(book_id) as db:
             with db.transaction():
@@ -1780,6 +1882,7 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                     (book_id, chapter_no, self._jsonb(ledger.model_dump(mode="json"))),
                 )
                 self._write_artifact(db, book_id, chapter_no, artifact)
+                self._write_entity_events(db, book_id, entity_events)
             self._publish(
                 directory,
                 chapter_no,
@@ -1791,6 +1894,95 @@ class PostgresStoryStore(_WorkspaceStoryStore):
                     "committed_ledger": _json_mirror(ledger),
                 },
             )
+
+    def _write_entity_events(
+        self, db: "Connection", book_id: str, events: Sequence[EntityEventRecord]
+    ) -> None:
+        for event in events:
+            self._execute(
+                db,
+                """
+                INSERT INTO {schema}.entity_event_index (
+                    book_id, entity_type, entity_id, chapter_no,
+                    entity_name, summary, state_snapshot_json, prose_excerpt
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (book_id, entity_type, entity_id, chapter_no) DO UPDATE SET
+                    entity_name = EXCLUDED.entity_name,
+                    summary = EXCLUDED.summary,
+                    state_snapshot_json = EXCLUDED.state_snapshot_json,
+                    prose_excerpt = EXCLUDED.prose_excerpt
+                """,
+                (
+                    book_id,
+                    event.entity_type,
+                    event.entity_id,
+                    event.chapter_no,
+                    event.entity_name,
+                    event.summary,
+                    self._jsonb(event.state_snapshot),
+                    event.prose_excerpt,
+                ),
+            )
+
+    def save_entity_events(self, book_id: str, events: list[EntityEventRecord]) -> None:
+        if events:
+            with self._book_connection(book_id) as db, db.transaction():
+                self._write_entity_events(db, book_id, events)
+
+    def query_entity_history(
+        self,
+        book_id: str,
+        entity_type: str,
+        entity_id: str,
+        limit: int = 3,
+        before_chapter: int | None = None,
+    ) -> list[EntityEventRecord]:
+        if limit <= 0:
+            return []
+        query = """
+            SELECT entity_type, entity_id, chapter_no, entity_name, summary,
+                   state_snapshot_json AS state_snapshot, prose_excerpt
+            FROM {schema}.entity_event_index
+            WHERE book_id = %s AND entity_type = %s AND entity_id = %s
+        """
+        params = (book_id, entity_type, entity_id)
+        if before_chapter is not None:
+            query += " AND chapter_no < %s"
+            params = (*params, before_chapter)
+        with self._connection() as db:
+            rows = self._execute(
+                db, query + " ORDER BY chapter_no DESC LIMIT %s", (*params, limit)
+            ).fetchall()
+        return [
+            EntityEventRecord(
+                entity_type=kind,
+                entity_id=key,
+                chapter_no=chapter,
+                entity_name=name,
+                summary=summary,
+                state_snapshot=snapshot,
+                prose_excerpt=excerpt,
+            )
+            for kind, key, chapter, name, summary, snapshot, excerpt in rows
+        ]
+
+    def list_recent_final_prose(
+        self, book_id: str, before_chapter: int, limit: int = 8
+    ) -> list[tuple[int, str]]:
+        if limit <= 0:
+            return []
+        with self._connection() as db:
+            rows = self._execute(
+                db,
+                """
+                SELECT chapter_no, polished_prose FROM {schema}.chapter_artifacts
+                WHERE book_id = %s AND chapter_no < %s AND status = 'committed'
+                    AND polished_prose IS NOT NULL
+                ORDER BY chapter_no DESC LIMIT %s
+                """,
+                (book_id, before_chapter, limit),
+            ).fetchall()
+        return rows
 
     def _read_artifact(
         self, db: "Connection", book_id: str, chapter_no: int

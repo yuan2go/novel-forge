@@ -116,7 +116,7 @@ def test_hot_ledger_stays_bounded_over_a_hundred_chapters():
         )
         assert len(ledger.info_gaps) <= 4
     assert len(ledger.archived_chronicle) == 96
-    assert len(ledger.tactics_history) == 3
+    assert list(ledger.tactics_history) == list(range(93, 101))
 
 
 def test_truncated_delta_retries_and_commits_only_valid_result(initialized):

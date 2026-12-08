@@ -8,7 +8,7 @@
       "schema": "novel_forge_v2",
       "tables": [
         "book_blueprints", "chapter_artifacts", "chapter_plans", "chapter_skeletons",
-        "ledger_snapshots", "llm_traces", "scene_drafts", "volume_arc_freezes"
+        "entity_event_index", "ledger_snapshots", "llm_traces", "scene_drafts", "volume_arc_freezes"
       ]
     }
   ],

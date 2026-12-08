@@ -1,6 +1,7 @@
 from collections import Counter
 
 from .models import (
+    TACTICS_WINDOW,
     BookBlueprint,
     ChapterPlan,
     NarrativeArcSegment,
@@ -90,7 +91,7 @@ class PacingObserver:
         )
         prior_tactics = {
             tactic_key(tag)
-            for number in (chapter_no - 2, chapter_no - 1)
+            for number in range(max(1, chapter_no - TACTICS_WINDOW + 1), chapter_no)
             for tag in ledger_after.tactics_history.get(number, [])
         }
         if not ledger_after.tactics_history:
@@ -102,7 +103,37 @@ class PacingObserver:
         )
         if repeated_tactics:
             guidance.append(
-                f"近 3 章重复使用破局手法 {'、'.join(repeated_tactics)}，下章须换招。"
+                f"近 {TACTICS_WINDOW} 章重复使用破局手法 {'、'.join(repeated_tactics)}，下章须换招。"
+            )
+
+        bank = ledger_after.genre_facets.payoff_bank
+        paid = [
+            debt
+            for debt in (
+                *bank.values(),
+                *(
+                    debt
+                    for entry in ledger_after.archived_chronicle
+                    for debt in entry.archived_payoffs.values()
+                ),
+            )
+            if debt.status == "paid_off" and debt.paid_chapter is not None
+        ]
+        last_paid = max((debt.paid_chapter for debt in paid), default=0)
+        drought = chapter_no - last_paid
+        if drought >= 3 and any(
+            debt.status in {"planted", "building"} for debt in bank.values()
+        ):
+            guidance.append(
+                f"已连续 {drought} 章蓄力未兑现，下章建议至少兑现 1 项 micro_win 小爽点或实质收获，避免持续憋屈。"
+            )
+        if chapter_no >= 15 and not any(
+            debt.tier in {"mid_climax", "grand_payoff"}
+            and chapter_no - 15 < debt.paid_chapter <= chapter_no
+            for debt in paid
+        ):
+            guidance.append(
+                "近 15 章未兑现 mid_climax 或 grand_payoff，下章建议安排阶段高潮并落实已有铺垫。"
             )
 
         absent_core_chars = {}
@@ -130,4 +161,5 @@ class PacingObserver:
             pacing_guidance=guidance,
             absent_core_chars=absent_core_chars,
             repeated_tactics=repeated_tactics,
+            payoff_drought_streak=drought,
         )

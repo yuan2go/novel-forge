@@ -6,7 +6,12 @@ from .blueprint import (
     verify_blueprint_freeze,
 )
 from .context_assembler import ContextAssembler
-from .delta_extractor import StateDeltaExtractor, apply_ledger_patch, compact_hot_ledger
+from .delta_extractor import (
+    StateDeltaExtractor,
+    apply_ledger_patch,
+    build_entity_events_for_chapter,
+    compact_hot_ledger,
+)
 from .dual_editor import ContinuityAuditor, ProsePolisher
 from .llm_port import ExistingProviderLLMAdapter, FakeLLMClient, LLMClient, LLMResponse
 from .models import (
@@ -21,12 +26,22 @@ from .models import (
     CharacterPatch,
     CharacterState,
     ChronicleEntry,
+    DynamicBanlist,
+    EntityEventRecord,
+    FactionPatch,
+    FactionState,
     FrozenBlueprintManifest,
+    GenreFacets,
+    GenreFacetsPatch,
     InformationGap,
     LedgerPatch,
     NarrativeArcSegment,
     OpenHook,
     PacingObservation,
+    PayoffDebt,
+    PayoffDebtPatch,
+    ProgressionEntry,
+    ProgressionPatch,
     PropPatch,
     PropState,
     SceneCard,
@@ -39,6 +54,7 @@ from .models import (
     ValueConflict,
     VolumeArcFreeze,
     VolumeBlueprint,
+    WorldClock,
     WorldRule,
 )
 from .pacing import PacingObserver
@@ -47,6 +63,7 @@ from .planner import ConflictPlanner, PlanningGateError
 from .relay_writer import SceneBoundaryReplayError, SceneRelayWriter
 from .skeleton_builder import SkeletonBuilder
 from .storage import InMemoryStoryStore, PostgresStoryStore, StoryStore
+from .tic_guard import DynamicTicGuard
 from .validator import (
     BlueprintValidator,
     ClicheHit,
@@ -76,9 +93,16 @@ __all__ = [
     "ConflictPlanner",
     "ContextAssembler",
     "ContinuityAuditor",
+    "DynamicBanlist",
+    "DynamicTicGuard",
+    "EntityEventRecord",
     "ExistingProviderLLMAdapter",
+    "FactionPatch",
+    "FactionState",
     "FakeLLMClient",
     "FrozenBlueprintManifest",
+    "GenreFacets",
+    "GenreFacetsPatch",
     "InMemoryStoryStore",
     "InformationGap",
     "LLMClient",
@@ -88,9 +112,13 @@ __all__ = [
     "OpenHook",
     "PacingObservation",
     "PacingObserver",
+    "PayoffDebt",
+    "PayoffDebtPatch",
     "PlanningGateError",
     "PostgresStoryStore",
     "PreFlightValidator",
+    "ProgressionEntry",
+    "ProgressionPatch",
     "PropPatch",
     "PropState",
     "ProsePolisher",
@@ -110,9 +138,11 @@ __all__ = [
     "ValidationResult",
     "VolumeArcFreeze",
     "VolumeBlueprint",
+    "WorldClock",
     "WorldRule",
     "apply_ledger_patch",
     "blueprint_to_initial_ledger",
+    "build_entity_events_for_chapter",
     "compact_hot_ledger",
     "prepare_blueprint_freeze",
     "verify_blueprint_freeze",

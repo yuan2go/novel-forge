@@ -1,7 +1,7 @@
 第 $chapter_no 章
 
 ## 套话候选
-$notes$residual_warnings
+$notes$residual_warnings$dynamic_banlist
 
 ## 原文
 $prose

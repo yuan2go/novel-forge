@@ -1,12 +1,23 @@
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    field_validator,
+    model_validator,
+)
 
 ChapterMode = Literal["setup", "escalation", "reversal", "volume_climax", "finale"]
 CLOSURE_MODES = frozenset({"volume_climax", "finale"})
 CLOSURE_HOOKS = frozenset({"volume_closure", "series_finale"})
 
 ChapterStatus = Literal["planned", "drafted", "polished", "committed"]
+EntityType = Literal["character", "prop", "faction"]
+PayoffTier = Literal["micro_win", "mid_climax", "grand_payoff"]
+PayoffStatus = Literal["planted", "building", "paid_off", "expired"]
+TACTICS_WINDOW = 8
 
 
 class ValueConflict(BaseModel):
@@ -104,6 +115,108 @@ class PropPatch(BaseModel):
     transfer_evidence: str = ""
 
 
+class EntityEventRecord(BaseModel):
+    entity_type: EntityType
+    entity_id: str
+    entity_name: str
+    chapter_no: int = Field(ge=1)
+    summary: str = Field(max_length=120)
+    state_snapshot: dict[str, Any] = Field(default_factory=dict)
+    prose_excerpt: str = Field(default="", max_length=300)
+
+
+class WorldClock(BaseModel):
+    calendar_label: str = ""
+    current_date: str = ""
+    elapsed_days: int = 0
+    protagonist_age: int | None = None
+
+
+class ProgressionEntry(BaseModel):
+    entity_id: str
+    realm_or_rank: str = ""
+    abilities_or_cards: list[str] = Field(default_factory=list)
+    numeric_resources: dict[str, int | FiniteFloat] = Field(default_factory=dict)
+
+
+class FactionState(BaseModel):
+    faction_id: str
+    name: str
+    region: str = ""
+    stance_to_protagonist: str = "中立"
+    power_summary: str = ""
+    last_seen_chapter: int = 0
+
+
+class PayoffDebt(BaseModel):
+    debt_id: str
+    setup_description: str
+    tier: PayoffTier = "micro_win"
+    introduced_chapter: int = 0
+    buildup_chapters: int = 0
+    status: PayoffStatus = "planted"
+    paid_chapter: int | None = None
+
+
+class GenreFacets(BaseModel):
+    world_clock: WorldClock | None = None
+    progression: dict[str, ProgressionEntry] = Field(default_factory=dict)
+    factions: dict[str, FactionState] = Field(default_factory=dict)
+    payoff_bank: dict[str, PayoffDebt] = Field(default_factory=dict)
+
+
+class ProgressionPatch(BaseModel):
+    entity_id: str
+    realm_or_rank: str | None = None
+    abilities_add: list[str] = Field(default_factory=list)
+    abilities_remove: list[str] = Field(default_factory=list)
+    numeric_resource_deltas: dict[str, int | FiniteFloat] = Field(default_factory=dict)
+
+
+class FactionPatch(BaseModel):
+    faction_id: str
+    name: str | None = None
+    region: str | None = None
+    stance_to_protagonist: str | None = None
+    power_summary: str | None = None
+
+
+class PayoffDebtPatch(BaseModel):
+    debt_id: str
+    setup_description: str | None = None
+    tier: PayoffTier | None = None
+    status: PayoffStatus | None = None
+
+
+class GenreFacetsPatch(BaseModel):
+    elapsed_days_delta: int = Field(default=0, ge=0)
+    new_current_date: str | None = None
+    progression_updates: list[ProgressionPatch] = Field(default_factory=list)
+    faction_updates: list[FactionPatch] = Field(default_factory=list)
+    payoff_updates: list[PayoffDebtPatch] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_unique_ids(self) -> "GenreFacetsPatch":
+        for field, keys in (
+            (
+                "progression_updates",
+                [item.entity_id for item in self.progression_updates],
+            ),
+            ("faction_updates", [item.faction_id for item in self.faction_updates]),
+            ("payoff_updates", [item.debt_id for item in self.payoff_updates]),
+        ):
+            if any(not key.strip() for key in keys) or len(set(keys)) != len(keys):
+                raise ValueError(f"{field} 的 ID 不可为空或重复。")
+        return self
+
+
+class DynamicBanlist(BaseModel):
+    banned_phrases: list[str] = Field(default_factory=list)
+    phrase_counts: dict[str, int] = Field(default_factory=dict)
+    window_chapters: int = 8
+    repeated_tactics: list[str] = Field(default_factory=list)
+
+
 class BookBlueprint(BaseModel):
     book_id: str
     title: str
@@ -115,6 +228,9 @@ class BookBlueprint(BaseModel):
     volumes: list[VolumeBlueprint]
     arcs: list[NarrativeArcSegment]
     key_props: list[PropState] = Field(default_factory=list)
+    initial_genre_facets: GenreFacets | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FrozenBlueprintManifest(BaseModel):
@@ -143,6 +259,7 @@ class ChronicleEntry(BaseModel):
     summary: str = Field(max_length=200)
     resolved_truth_ids: list[str] = Field(default_factory=list)
     archived_hook_ids: list[str] = Field(default_factory=list)
+    archived_payoffs: dict[str, PayoffDebt] = Field(default_factory=dict)
 
 
 class PacingObservation(BaseModel):
@@ -154,6 +271,7 @@ class PacingObservation(BaseModel):
     pacing_guidance: list[str]
     absent_core_chars: dict[str, int] = Field(default_factory=dict)
     repeated_tactics: list[str] = Field(default_factory=list)
+    payoff_drought_streak: int = 0
 
 
 class CharacterState(BaseModel):
@@ -216,6 +334,7 @@ class StateLedger(BaseModel):
     recent_tactics: list[str] = Field(default_factory=list)
     tactics_history: dict[int, list[str]] = Field(default_factory=dict)
     props: dict[str, PropState] = Field(default_factory=dict)
+    genre_facets: GenreFacets = Field(default_factory=GenreFacets)
 
 
 class SceneCard(BaseModel):
@@ -229,6 +348,9 @@ class SceneCard(BaseModel):
     concrete_details: list[str]
     exit_state: str
     target_chars: int = 900
+    pov_char_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ChapterPlan(BaseModel):
@@ -281,6 +403,9 @@ class SceneSkeleton(BaseModel):
     physical_blocking: str
     key_dialogue_beats: list[str] = Field(min_length=2, max_length=4)
     exit_physical_state: str
+    pov_char_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ChapterSkeleton(BaseModel):
@@ -315,6 +440,7 @@ class LedgerPatch(BaseModel):
     chapter_conflict_tags: list[str] = Field(default_factory=list)
     chapter_tactics: list[str] = Field(default_factory=list)
     prop_updates: list[PropPatch] = Field(default_factory=list)
+    genre_patch: GenreFacetsPatch | None = None
 
 
 class ChapterArtifact(BaseModel):

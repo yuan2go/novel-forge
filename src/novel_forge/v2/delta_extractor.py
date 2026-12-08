@@ -1,5 +1,8 @@
 import json
+import logging
+import re
 from collections.abc import Callable, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import TypeVar
 
@@ -12,22 +15,31 @@ from .llm_port import (
     text_digest,
 )
 from .models import (
+    TACTICS_WINDOW,
     AuditIssue,
     AuditRepair,
     ChapterArtifact,
     ChapterPlan,
     CharacterPatch,
     ChronicleEntry,
+    EntityEventRecord,
+    FactionState,
+    GenreFacets,
     LedgerPatch,
+    PayoffDebt,
+    ProgressionEntry,
     PropState,
     SceneDraft,
     StateLedger,
     VolumeBlueprint,
+    WorldClock,
 )
 from .prompts import DEFAULT_PROMPTS, render_prompt
 from .storage import StoryStore
 
 _Item = TypeVar("_Item")
+_LOGGER = logging.getLogger(__name__)
+_SENTENCE_END = re.compile(r"[。！？!?；;\n]+[”’」』]*")
 
 
 def _merge(
@@ -71,6 +83,29 @@ def compact_hot_ledger(
     }
     cutoff = ledger.current_chapter - active_window
 
+    def archive(chapter: int, summary: str, **fields: object) -> None:
+        volume = next(
+            (
+                v.volume_no
+                for v in volumes
+                if v.chapter_start <= chapter <= v.chapter_end
+            ),
+            volumes[0].volume_no if volumes else 1,
+        )
+        group = volume, str(chapter)
+        entry = entries.get(group) or ChronicleEntry(
+            volume_no=volume, chapter_range=str(chapter), summary=""
+        )
+        data = entry.model_dump()
+        for field, value in fields.items():
+            data[field] = (
+                {**data[field], **value}
+                if isinstance(value, dict)
+                else [*data[field], value]
+            )
+        data["summary"] = f"{entry.summary}；{summary[:65]}".lstrip("；")[:200]
+        entries[group] = ChronicleEntry.model_validate(data)
+
     for collection, closed, id_field, text_field, archived in (
         (gaps, {"resolved"}, "resolved_truth_ids", "fact_truth", archived_truths),
         (
@@ -90,33 +125,33 @@ def compact_hot_ledger(
             del collection[key]
             if key in archived:
                 continue
-            volume = next(
-                (
-                    v.volume_no
-                    for v in volumes
-                    if v.chapter_start <= chapter <= v.chapter_end
-                ),
-                volumes[0].volume_no if volumes else 1,
-            )
-            group = volume, str(chapter)
-            entry = entries.get(group)
-            summary = f"{key}（{item.status}）{getattr(item, text_field).strip()}"[:65]
-            if entry is None:
-                entry = ChronicleEntry(
-                    volume_no=volume, chapter_range=str(chapter), summary=""
-                )
-            entries[group] = entry.model_copy(
-                update={
-                    "summary": f"{entry.summary}；{summary}".lstrip("；")[:200],
-                    id_field: [*getattr(entry, id_field), key],
-                }
+            archive(
+                chapter,
+                f"{key}（{item.status}）{getattr(item, text_field).strip()}",
+                **{id_field: key},
             )
 
+    payoff_bank = ledger.genre_facets.payoff_bank.copy()
+    for key, debt in sorted(ledger.genre_facets.payoff_bank.items()):
+        if (
+            debt.status == "paid_off"
+            and debt.paid_chapter is not None
+            and debt.paid_chapter <= cutoff
+        ):
+            del payoff_bank[key]
+            archive(
+                debt.paid_chapter,
+                f"{key}（已兑现）{debt.setup_description.strip()}",
+                archived_payoffs={key: debt},
+            )
     return ledger.model_copy(
         update={
             "info_gaps": gaps,
             "open_hooks": hooks,
             "archived_chronicle": list(entries.values()),
+            "genre_facets": ledger.genre_facets.model_copy(
+                update={"payoff_bank": payoff_bank}
+            ),
         }
     )
 
@@ -143,6 +178,185 @@ def _apply_props(previous: StateLedger, patch: LedgerPatch) -> dict[str, PropSta
                 update={"last_changed_chapter": previous.current_chapter + 1}
             )
     return props
+
+
+def _apply_genre_facets(
+    previous: StateLedger, patch: LedgerPatch, chapter: int
+) -> GenreFacets:
+    facets = previous.genre_facets.model_copy(deep=True)
+    for debt in facets.payoff_bank.values():
+        if debt.status in {"planted", "building"}:
+            debt.buildup_chapters += 1
+    changes = patch.genre_patch
+    if changes is None:
+        return facets
+    if changes.elapsed_days_delta or changes.new_current_date is not None:
+        clock = facets.world_clock or WorldClock()
+        clock.elapsed_days += changes.elapsed_days_delta
+        if changes.new_current_date is not None:
+            clock.current_date = changes.new_current_date
+        facets.world_clock = clock
+    for change in changes.progression_updates:
+        entry = facets.progression.get(change.entity_id) or ProgressionEntry(
+            entity_id=change.entity_id
+        )
+        if change.realm_or_rank is not None:
+            entry.realm_or_rank = change.realm_or_rank
+        if change.abilities_add or change.abilities_remove:
+            removed = set(change.abilities_remove)
+            entry.abilities_or_cards = list(
+                dict.fromkeys(
+                    [
+                        *(
+                            ability
+                            for ability in entry.abilities_or_cards
+                            if ability not in removed
+                        ),
+                        *change.abilities_add,
+                    ]
+                )
+            )
+        for resource, delta in change.numeric_resource_deltas.items():
+            balance = entry.numeric_resources.get(resource, 0)
+            if isinstance(balance, int) and isinstance(delta, int):
+                total = balance + delta
+            else:
+                total = float(Decimal(str(balance)) + Decimal(str(delta)))
+            if total < 0:
+                _LOGGER.warning(
+                    "第 %s 章 %s 的数值资源 %s 低于零，钳位到 0。",
+                    chapter,
+                    change.entity_id,
+                    resource,
+                )
+                total = 0
+            entry.numeric_resources[resource] = total
+        facets.progression[change.entity_id] = ProgressionEntry.model_validate(
+            entry.model_dump()
+        )
+    for change in changes.faction_updates:
+        existing = facets.factions.get(change.faction_id)
+        facets.factions[change.faction_id] = FactionState.model_validate(
+            {
+                **(existing.model_dump() if existing else {}),
+                **change.model_dump(exclude_none=True),
+                "last_seen_chapter": chapter,
+            }
+        )
+    archived = {
+        key for entry in previous.archived_chronicle for key in entry.archived_payoffs
+    }
+    for change in changes.payoff_updates:
+        if change.debt_id in archived:
+            continue
+        debt = facets.payoff_bank.get(change.debt_id)
+        if debt is None:
+            debt = PayoffDebt.model_validate(
+                {
+                    **change.model_dump(exclude_none=True),
+                    "introduced_chapter": chapter,
+                }
+            )
+        elif debt.status in {"paid_off", "expired"}:
+            continue
+        else:
+            debt = debt.model_copy(update=change.model_dump(exclude_none=True))
+        if debt.status == "paid_off":
+            debt.paid_chapter = chapter
+        facets.payoff_bank[debt.debt_id] = debt
+    return facets
+
+
+def _entity_excerpt(prose: str, name: str) -> str:
+    index = prose.find(name) if name else -1
+    if index < 0:
+        return ""
+    start = 0
+    for boundary in _SENTENCE_END.finditer(prose):
+        if boundary.end() > index:
+            end = boundary.end()
+            break
+        start = boundary.end()
+    else:
+        end = len(prose)
+    if end - start > 300:
+        start = max(start, min(index - 80, end - 300))
+        start = max(start, index + min(len(name), 300) - 300)
+    return prose[start : min(end, start + 300)].strip()
+
+
+def build_entity_events_for_chapter(
+    chapter_no: int,
+    plan: ChapterPlan,
+    patch: LedgerPatch,
+    ledger_after: StateLedger,
+    final_prose: str,
+) -> list[EntityEventRecord]:
+    cast = {char_id for scene in plan.scenes for char_id in scene.cast_ids}
+    characters = (
+        cast
+        | patch.character_updates.keys()
+        | {char.char_id for char in patch.new_characters}
+    )
+    changes = patch.genre_patch
+    deltas: dict[str, list[str]] = {}
+    for delta in patch.committed_deltas:
+        deltas.setdefault(delta.target_id, []).append(f"{delta.before} → {delta.after}")
+    events = []
+    if changes is not None:
+        characters.update(item.entity_id for item in changes.progression_updates)
+    for key in sorted((characters | deltas.keys()) & ledger_after.characters.keys()):
+        char = ledger_after.characters[key]
+        snapshot = char.model_dump(mode="json")
+        if progression := ledger_after.genre_facets.progression.get(key):
+            snapshot["progression"] = progression.model_dump(mode="json")
+        notes = [
+            f"退场状态：{char.status}，地点：{char.location}，目标：{char.current_goal}",
+            *deltas.get(key, []),
+        ]
+        events.append(
+            EntityEventRecord(
+                entity_type="character",
+                entity_id=key,
+                entity_name=char.name,
+                chapter_no=chapter_no,
+                summary="；".join(notes)[:120],
+                state_snapshot=snapshot,
+                prose_excerpt=_entity_excerpt(final_prose, char.name),
+            )
+        )
+    for change in patch.prop_updates:
+        prop = ledger_after.props[change.prop_id]
+        if prop.last_changed_chapter == chapter_no:
+            summary = f"归属：{prop.holder_id or prop.location}，状况：{prop.condition}；{change.transfer_evidence}"
+            events.append(
+                EntityEventRecord(
+                    entity_type="prop",
+                    entity_id=prop.prop_id,
+                    entity_name=prop.name,
+                    chapter_no=chapter_no,
+                    summary=summary[:120],
+                    state_snapshot=prop.model_dump(mode="json"),
+                    prose_excerpt=_entity_excerpt(final_prose, prop.name),
+                )
+            )
+    for key in sorted(
+        {item.faction_id for item in changes.faction_updates} if changes else set()
+    ):
+        faction = ledger_after.genre_facets.factions[key]
+        summary = f"立场：{faction.stance_to_protagonist}，区域：{faction.region}；{faction.power_summary}"
+        events.append(
+            EntityEventRecord(
+                entity_type="faction",
+                entity_id=key,
+                entity_name=faction.name,
+                chapter_no=chapter_no,
+                summary=summary[:120],
+                state_snapshot=faction.model_dump(mode="json"),
+                prose_excerpt=_entity_excerpt(final_prose, faction.name),
+            )
+        )
+    return events
 
 
 def apply_ledger_patch(
@@ -250,9 +464,9 @@ def apply_ledger_patch(
     tactics_history = {
         number: labels
         for number, labels in previous.tactics_history.items()
-        if number >= chapter - 2
+        if chapter - TACTICS_WINDOW < number < chapter
     }
-    if not previous.tactics_history and previous.recent_tactics:
+    if chapter > 1 and not previous.tactics_history and previous.recent_tactics:
         tactics_history[chapter - 1] = previous.recent_tactics
     tactics_history[chapter] = list(
         dict.fromkeys(tag.strip() for tag in patch.chapter_tactics if tag.strip())
@@ -265,6 +479,7 @@ def apply_ledger_patch(
             "open_hooks": hooks,
             "recent_conflict_tags": patch.chapter_conflict_tags,
             "props": props,
+            "genre_facets": _apply_genre_facets(previous, patch, chapter),
             "recent_tactics": list(
                 dict.fromkeys(
                     tag
@@ -398,7 +613,13 @@ class StateDeltaExtractor:
                     committed_deltas=patch.committed_deltas,
                 )
                 self._store.commit_chapter(
-                    previous, ledger, artifact, expected_drafts=expected_drafts
+                    previous,
+                    ledger,
+                    artifact,
+                    expected_drafts=expected_drafts,
+                    entity_events=build_entity_events_for_chapter(
+                        chapter_no, plan, patch, ledger, final_prose
+                    ),
                 )
                 trace.record_gate(
                     stage,

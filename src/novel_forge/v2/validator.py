@@ -240,6 +240,16 @@ class PreFlightValidator:
             else:
                 goals[goal] = index
             chapter_cast.update(scene.cast_ids)
+            if scene.pov_char_id is not None:
+                pov = ledger.characters.get(scene.pov_char_id)
+                if (
+                    pov is None
+                    or pov.status == "dead"
+                    or scene.pov_char_id not in scene.cast_ids
+                ):
+                    errors.append(
+                        f"{field}.pov_char_id：须指向账本中仍在世且属于本场 cast_ids 的角色。"
+                    )
             allowed = set(scene.allow_dead_cast_ids)
             for cast_index, char_id in enumerate(scene.cast_ids):
                 character = ledger.characters.get(char_id)

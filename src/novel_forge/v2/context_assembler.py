@@ -3,12 +3,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .blueprint import merge_volume_arc_freezes
+from .entity_memory import (
+    DORMANT_THRESHOLD,
+    arc_entity_text,
+    mentions_entity,
+    plan_entity_text,
+    recall_entity_memory,
+    scene_entity_text,
+)
 from .models import (
     CLOSURE_MODES,
     BookBlueprint,
     ChapterMode,
     ChapterPlan,
     CharacterState,
+    DynamicBanlist,
     InformationGap,
     OpenHook,
     SceneCard,
@@ -20,6 +29,7 @@ from .models import (
 from .pacing import arc_emotions, arcs_for_chapter
 from .prompts import DEFAULT_CONFIG
 from .storage import StoryStore
+from .tic_guard import DynamicTicGuard
 
 _HOOK_ORDER = {"immediate": 0, "arc": 1, "long_term": 2}
 _STYLE_ANCHOR = DEFAULT_CONFIG / "style_anchor.md"
@@ -47,8 +57,21 @@ def frozen_blueprint_for_ledger(
     return None
 
 
-def prop_ownership(ledger: StateLedger) -> dict[str, object]:
-    if not ledger.props:
+def prop_ownership(
+    ledger: StateLedger,
+    *,
+    chapter_no: int | None = None,
+    references: str = "",
+    dormant_threshold: int = DORMANT_THRESHOLD,
+) -> dict[str, object]:
+    props = {
+        key: prop
+        for key, prop in ledger.props.items()
+        if chapter_no is None
+        or chapter_no - prop.last_changed_chapter <= dormant_threshold
+        or mentions_entity(references, key, prop.name)
+    }
+    if not props:
         return {}
     return {
         "【关键道具唯一归属表】": {
@@ -61,7 +84,7 @@ def prop_ownership(ledger: StateLedger) -> dict[str, object]:
                 ),
                 "condition": prop.condition,
             }
-            for key, prop in sorted(ledger.props.items())
+            for key, prop in sorted(props.items())
         }
     }
 
@@ -116,6 +139,7 @@ class PlanningContext:
     expected_payoffs: tuple[str, ...] = ()
     previous_committed_prose: str = ""
     current_volume: VolumeBlueprint | None = None
+    continuity_slice: dict[str, object] | None = None
 
     @property
     def volume_arc_goal(self) -> str:
@@ -138,13 +162,20 @@ class SceneContext:
     style_anchor: str
     blueprint_slice: dict[str, object] | None = None
     prop_table: dict[str, object] | None = None
+    continuity_slice: dict[str, object] | None = None
+    dynamic_banlist: DynamicBanlist | None = None
 
 
 class ContextAssembler:
     def __init__(
-        self, store: StoryStore, style_anchor_path: Path | None = None
+        self,
+        store: StoryStore,
+        style_anchor_path: Path | None = None,
+        *,
+        dormant_threshold: int = DORMANT_THRESHOLD,
     ) -> None:
         self._store = store
+        self._dormant_threshold = dormant_threshold
         self._style_anchor_path = (
             style_anchor_path if style_anchor_path is not None else _STYLE_ANCHOR
         )
@@ -171,15 +202,24 @@ class ContextAssembler:
             key=lambda gap: (gap.introduced_chapter, gap.gap_id),
         )
 
-    def build_planning_context(self, book_id: str, chapter_no: int) -> PlanningContext:
+    def build_planning_context(
+        self, book_id: str, chapter_no: int, plan: ChapterPlan | None = None
+    ) -> PlanningContext:
         ledger = self._chapter_ledger(book_id, chapter_no)
+        plan = plan or self._store.get_latest_plan(book_id, chapter_no)
+        if plan is not None and plan.chapter_no != chapter_no:
+            raise ValueError("Context chapter does not match the plan")
         previous = (
             self._store.get_latest_working_prose(book_id, chapter_no - 1)
             if chapter_no > 1
             else None
         )
         active_characters = sorted(
-            ledger.characters.values(),
+            (
+                char
+                for char in ledger.characters.values()
+                if chapter_no - char.last_seen_chapter <= self._dormant_threshold
+            ),
             key=lambda character: (-character.last_seen_chapter, character.char_id),
         )[:12]
         open_hooks = sorted(
@@ -208,6 +248,10 @@ class ContextAssembler:
         volume = None
         mode: ChapterMode = "escalation"
         payoffs: list[str] = []
+        references = plan_entity_text(plan) if plan is not None else []
+        cast = (
+            {key for scene in plan.scenes for key in scene.cast_ids} if plan else set()
+        )
         if blueprint is not None:
             forbidden = _unrevealed_truths(blueprint, chapter_no)
             gaps = self._visible_gaps(gaps, forbidden)
@@ -221,6 +265,7 @@ class ContextAssembler:
                 None,
             )
             arcs = arcs_for_chapter(blueprint, chapter_no)
+            references.extend(arc_entity_text(arcs))
             mode = next(
                 (arc.chapter_mode for arc in arcs if arc.chapter_mode), "escalation"
             )
@@ -276,6 +321,7 @@ class ContextAssembler:
                 if ledger.pacing_history
                 else [],
             }
+        hot_ids = {char.char_id for char in active_characters}
         return PlanningContext(
             book_id=book_id,
             chapter_no=chapter_no,
@@ -293,6 +339,24 @@ class ContextAssembler:
             expected_payoffs=tuple(
                 dict.fromkeys(payoff.strip() for payoff in payoffs if payoff.strip())
             ),
+            continuity_slice={
+                **prop_ownership(
+                    ledger,
+                    chapter_no=chapter_no,
+                    references="\n".join(references),
+                    dormant_threshold=self._dormant_threshold,
+                ),
+                **self._genre_slice(ledger, chapter_no, hot_ids | cast, references),
+                **recall_entity_memory(
+                    self._store,
+                    ledger,
+                    chapter_no,
+                    references=references,
+                    cast_ids=cast,
+                    hot_character_ids=hot_ids,
+                    dormant_threshold=self._dormant_threshold,
+                ),
+            },
         )
 
     @staticmethod
@@ -324,9 +388,176 @@ class ContextAssembler:
                     ],
                 }
             )
-        if plan is not None and plan.chapter_mode in CLOSURE_MODES:
-            constraints["收官必兑现清单"] = plan.mandatory_payoffs
+        if plan is not None:
+            if plan.chapter_mode in CLOSURE_MODES:
+                constraints["收官必兑现清单"] = plan.mandatory_payoffs
+            locks = {
+                scene.scene_no: self._pov_slice(
+                    ledger, scene, self._scene_gaps(ledger, scene)
+                )
+                for scene in plan.scenes
+                if scene.pov_char_id is not None
+            }
+            if locks:
+                constraints["分场视角约束"] = locks
         return constraints or None
+
+    def _genre_slice(
+        self,
+        ledger: StateLedger,
+        chapter_no: int,
+        cast: set[str],
+        references: list[str],
+    ) -> dict[str, object]:
+        facets = ledger.genre_facets
+        text = "\n".join(references)
+        genre: dict[str, object] = {}
+        if facets.world_clock is not None:
+            genre["world_clock"] = facets.world_clock.model_dump(
+                mode="json", exclude_defaults=True
+            )
+        progression = {
+            key: entry.model_dump(mode="json", exclude_defaults=True)
+            for key, entry in facets.progression.items()
+            if key in cast
+            or mentions_entity(
+                text,
+                key,
+                ledger.characters[key].name if key in ledger.characters else "",
+            )
+        }
+        factions = {
+            key: faction.model_dump(mode="json", exclude_defaults=True)
+            for key, faction in facets.factions.items()
+            if chapter_no - faction.last_seen_chapter <= self._dormant_threshold
+            or mentions_entity(text, key, faction.name)
+        }
+        debts = {
+            key: debt.model_dump(
+                mode="json",
+                include={"setup_description", "tier", "status", "buildup_chapters"},
+            )
+            for key, debt in facets.payoff_bank.items()
+            if debt.status in {"planted", "building"}
+        }
+        for key, value in (
+            ("progression", progression),
+            ("factions", factions),
+            ("payoff_bank", debts),
+        ):
+            if value:
+                genre[key] = value
+        return {"genre_facets": genre} if genre else {}
+
+    @staticmethod
+    def _scene_gaps(ledger: StateLedger, scene: SceneCard) -> list[InformationGap]:
+        cast = set(scene.cast_ids)
+        return sorted(
+            (
+                gap
+                for gap in ledger.info_gaps.values()
+                if (scene.pov_char_id is not None or gap.status != "resolved")
+                and (
+                    cast.intersection(gap.holders)
+                    or cast.intersection(gap.misled_targets)
+                )
+            ),
+            key=lambda gap: (gap.introduced_chapter, gap.gap_id),
+        )
+
+    @staticmethod
+    def _pov_slice(
+        ledger: StateLedger,
+        scene: SceneCard,
+        gaps: list[InformationGap],
+    ) -> dict[str, object]:
+        pov = scene.pov_char_id
+        if pov is None:
+            return {}
+        character = ledger.characters.get(pov)
+        if character is None or character.status == "dead" or pov not in scene.cast_ids:
+            raise ValueError(f"第 {scene.scene_no} 场 pov_char_id 无效：{pov}")
+        known = {}
+        unknown = {}
+        for gap in gaps:
+            if pov in gap.holders and pov not in gap.misled_targets:
+                known[gap.gap_id] = gap.fact_truth
+            else:
+                unknown[gap.gap_id] = {
+                    "真相": gap.fact_truth,
+                    **(
+                        {"POV 误信": gap.misled_targets[pov]}
+                        if pov in gap.misled_targets
+                        else {}
+                    ),
+                }
+        return {
+            f"【本场视角锁：{character.name}({pov})】": {
+                "POV 已知事实": known,
+                "POV 未知/被蒙蔽真相（严禁在视角内心理描写或叙述中泄露）": unknown,
+            }
+        }
+
+    def _scene_constraints(
+        self,
+        ledger: StateLedger,
+        chapter_no: int,
+        scene: SceneCard,
+        gaps: list[InformationGap],
+    ) -> dict[str, object]:
+        references = scene_entity_text(scene)
+        return {
+            **self._pov_slice(ledger, scene, gaps),
+            **self._genre_slice(ledger, chapter_no, set(scene.cast_ids), references),
+            **recall_entity_memory(
+                self._store,
+                ledger,
+                chapter_no,
+                references=references,
+                cast_ids=scene.cast_ids,
+                dormant_threshold=self._dormant_threshold,
+            ),
+        }
+
+    def build_skeleton_context(
+        self, book_id: str, chapter_no: int, plan: ChapterPlan
+    ) -> dict[int, dict[str, object]]:
+        if chapter_no != plan.chapter_no:
+            raise ValueError("Context chapter does not match the plan")
+        ledger = self._chapter_ledger(book_id, chapter_no)
+        blueprint = frozen_blueprint_for_ledger(self._store, ledger)
+        forbidden = _unrevealed_truths(blueprint, chapter_no) if blueprint else []
+        locked = any(scene.pov_char_id is not None for scene in plan.scenes)
+        result = {}
+        for scene in plan.scenes:
+            gaps = self._visible_gaps(self._scene_gaps(ledger, scene), forbidden)
+            constraints = self._scene_constraints(ledger, chapter_no, scene, gaps)
+            if locked and scene.pov_char_id is None and gaps:
+                constraints["active_info_gaps"] = [
+                    gap.model_dump(mode="json") for gap in gaps
+                ]
+            if constraints:
+                result[scene.scene_no] = constraints
+        return result
+
+    def build_dynamic_banlist(
+        self,
+        book_id: str,
+        chapter_no: int,
+        *,
+        ledger: StateLedger | None = None,
+        blueprint: BookBlueprint | None = None,
+    ) -> DynamicBanlist:
+        prose = self._store.list_recent_final_prose(book_id, chapter_no)
+        if not prose:
+            return DynamicBanlist()
+        if ledger is None:
+            try:
+                ledger = self._chapter_ledger(book_id, chapter_no)
+            except LookupError:
+                return DynamicBanlist()
+            blueprint = frozen_blueprint_for_ledger(self._store, ledger)
+        return DynamicTicGuard.build_banlist(prose, ledger, blueprint)
 
     def build_scene_context(
         self,
@@ -354,12 +585,7 @@ class ContextAssembler:
             for char_id in cast_ids
             if char_id in ledger.characters
         ]
-        gaps = [
-            gap
-            for gap in self._active_info_gaps(ledger)
-            if cast_ids.keys() & gap.holders
-            or cast_ids.keys() & gap.misled_targets.keys()
-        ]
+        gaps = self._scene_gaps(ledger, scene)
         blueprint = frozen_blueprint_for_ledger(self._store, ledger)
         blueprint_slice = None
         if blueprint is not None:
@@ -378,7 +604,7 @@ class ContextAssembler:
             scene_no=scene_no,
             scene=scene,
             active_characters=characters,
-            active_info_gaps=gaps,
+            active_info_gaps=gaps if scene.pov_char_id is None else [],
             prev_scene_prose=prev_scene_prose,
             physical_scene_anchor=(
                 _last_two_paragraphs(prev_scene_prose) if scene_no > 1 else ""
@@ -386,5 +612,15 @@ class ContextAssembler:
             next_scene_head=next_scene_head,
             style_anchor=self._style_anchor_path.read_text(encoding="utf-8-sig"),
             blueprint_slice=blueprint_slice,
-            prop_table=prop_ownership(ledger) or None,
+            prop_table=prop_ownership(
+                ledger,
+                chapter_no=chapter_no,
+                references="\n".join(scene_entity_text(scene)),
+                dormant_threshold=self._dormant_threshold,
+            )
+            or None,
+            continuity_slice=self._scene_constraints(ledger, chapter_no, scene, gaps),
+            dynamic_banlist=self.build_dynamic_banlist(
+                book_id, chapter_no, ledger=ledger, blueprint=blueprint
+            ),
         )

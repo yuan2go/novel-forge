@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from .entity_memory import arc_entity_text, recall_entity_memory
 from .llm_port import (
     LLMClient,
     json_validation_errors,
@@ -24,6 +25,7 @@ from .models import (
     CharacterBlueprint,
     CharacterState,
     FrozenBlueprintManifest,
+    GenreFacets,
     InformationGap,
     NarrativeArcSegment,
     PropState,
@@ -57,6 +59,7 @@ class _ThemeWorld(BaseModel):
     world_rules: list[WorldRule]
     ground_truths: list[StoryTruth]
     key_props: list[PropState] = Field(default_factory=list)
+    initial_genre_facets: GenreFacets | None = None
 
 
 class _OutlineCast(BaseModel):
@@ -350,6 +353,7 @@ class BlueprintBuilder:
             characters=outline.characters if outline else [],
             arcs=arcs.arcs if arcs else [],
             key_props=theme.key_props,
+            initial_genre_facets=theme.initial_genre_facets,
         )
 
     def draft_theme_world(self, book_id: str, premise_text: str) -> _ThemeWorld:
@@ -532,15 +536,29 @@ class BlueprintBuilder:
             )
             return errors
 
+        references = [
+            volume.volume_goal,
+            *volume.turning_points,
+            *arc_entity_text(arc for arc in current.arcs if arc.volume_no == volume_no),
+        ]
+        ledger_input = ledger.model_dump(
+            mode="json", exclude={"pacing_history", "tactics_history"}
+        )
+        ledger_input.update(
+            recall_entity_memory(
+                store,
+                ledger,
+                volume.chapter_start,
+                references=references,
+            )
+        )
         draft = self._draft(
             book_id,
             "blueprint_roll_volume",
             {
                 "volume": _pretty_json(volume),
                 "blueprint": _pretty_json(current),
-                "ledger": ledger.model_dump_json(
-                    exclude={"pacing_history", "tactics_history"}
-                ),
+                "ledger": json.dumps(ledger_input, ensure_ascii=False),
             },
             _Arcs,
             validate,
@@ -565,6 +583,7 @@ def blueprint_payload(
     payload = blueprint.model_dump(mode="json")
     if (
         frozen_sha256 is None
+        or blueprint.initial_genre_facets is not None
         or payload["key_props"]
         or any(
             arc["chapter_mode"] is not None or arc["mandatory_payoffs"]
@@ -878,4 +897,7 @@ def blueprint_to_initial_ledger(
         props={
             prop.prop_id: prop.model_copy(deep=True) for prop in blueprint.key_props
         },
+        genre_facets=(blueprint.initial_genre_facets or GenreFacets()).model_copy(
+            deep=True
+        ),
     )

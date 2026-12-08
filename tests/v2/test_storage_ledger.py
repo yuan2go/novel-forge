@@ -9,9 +9,11 @@ from pydantic import ValidationError
 
 from novel_forge.v2.models import (
     AuditIssue,
+    ChapterArtifact,
     ChapterPlan,
     ChapterSkeleton,
     CharacterState,
+    EntityEventRecord,
     InformationGap,
     LedgerPatch,
     OpenHook,
@@ -30,6 +32,7 @@ from novel_forge.v2.blueprint import volume_arcs_digest
 from novel_forge.v2.storage import _SCHEMA_DDL
 
 TABLES = (
+    "entity_event_index",
     "ledger_snapshots",
     "chapter_plans",
     "chapter_skeletons",
@@ -614,6 +617,57 @@ def test_trace_replay_is_immutable_until_its_chapter_is_rolled_back(
         record(other_book_id, 2, 1)
 
 
+def make_entity_event(chapter, summary="本章退场"):
+    return EntityEventRecord(
+        entity_type="character",
+        entity_id="char-1",
+        entity_name="闻澄",
+        chapter_no=chapter,
+        summary=summary,
+        state_snapshot={"location": "北码头"},
+        prose_excerpt="闻澄离开北码头。",
+    )
+
+
+def test_entity_event_and_recent_committed_prose_contract(
+    store, book_id, other_book_id
+):
+    first = make_entity_event(1)
+    second = make_entity_event(2)
+    replacement = make_entity_event(2, "更新后的事件")
+    base = make_ledger(0, book_id)
+    store.save_ledger_snapshot(base)
+    store.commit_chapter(
+        base,
+        make_ledger(1, book_id),
+        ChapterArtifact(status="committed", polished_prose="第一章"),
+        entity_events=[first],
+    )
+    store.save_entity_events(book_id, [second])
+    store.save_entity_events(book_id, [replacement, replacement])
+    store.save_entity_events(other_book_id, [second])
+    assert store.query_entity_history(book_id, "character", "char-1") == [
+        replacement,
+        first,
+    ]
+    assert store.query_entity_history(
+        book_id, "character", "char-1", before_chapter=2
+    ) == [first]
+    assert store.query_entity_history(book_id, "character", "char-1", limit=1) == [
+        replacement
+    ]
+    assert store.query_entity_history(book_id, "faction", "char-1") == []
+    store.save_chapter_artifact(book_id, 2, status="polished", polished_prose="仅精修")
+    store.save_chapter_artifact(book_id, 3, status="committed", polished_prose="第三章")
+    assert store.list_recent_final_prose(book_id, 4) == [(3, "第三章"), (1, "第一章")]
+    assert store.list_recent_final_prose(book_id, 3, limit=1) == [(1, "第一章")]
+    assert store.list_recent_final_prose(other_book_id, 4) == []
+    store.rollback_to_chapter(book_id, 1)
+    assert store.query_entity_history(book_id, "character", "char-1") == [first]
+    assert store.query_entity_history(other_book_id, "character", "char-1") == [second]
+    assert store.list_recent_final_prose(book_id, 4) == [(1, "第一章")]
+
+
 @pytest.mark.postgres
 def test_postgres_schema_and_snapshot_readback_across_store_instances(
     postgres_url, postgres_store, book_id
@@ -650,6 +704,7 @@ def test_postgres_schema_and_snapshot_readback_across_store_instances(
         ("chapter_skeletons", "skeleton_json", "jsonb"),
         ("chapter_artifacts", "audit_issues_json", "jsonb"),
         ("chapter_artifacts", "committed_deltas_json", "jsonb"),
+        ("entity_event_index", "state_snapshot_json", "jsonb"),
         ("llm_traces", "evidence_json", "jsonb"),
         ("book_blueprints", "blueprint_json", "jsonb"),
         ("book_blueprints", "manifest_json", "jsonb"),
@@ -684,6 +739,8 @@ def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
     import psycopg
 
     postgres_store.save_ledger_snapshot(make_ledger(2, book_id))
+    event = make_entity_event(2)
+    postgres_store.save_entity_events(book_id, [event])
     postgres_store.save_plan(book_id, make_plan(2))
     assert postgres_store.save_skeleton(book_id, 2, skeleton_factory(2)) == 1
     postgres_store.save_scene_draft(book_id, 2, 1, "初稿")
@@ -716,6 +773,9 @@ def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
             short_timeout_store.rollback_to_chapter(book_id, 1)
 
     assert postgres_store.get_ledger(book_id, 2) is not None
+    assert postgres_store.query_entity_history(book_id, "character", "char-1") == [
+        event
+    ]
     assert postgres_store.get_plan(book_id, 2) == make_plan(2)
     assert postgres_store.get_latest_skeleton(book_id, 2) == skeleton_factory(2)
     assert postgres_store.get_scene_draft(book_id, 2, 1).prose == "初稿"
@@ -729,6 +789,7 @@ def test_postgres_rollback_is_atomic_when_a_later_delete_fails(
 
     postgres_store.rollback_to_chapter(book_id, 1)
     assert postgres_store.get_ledger(book_id, 2) is None
+    assert postgres_store.query_entity_history(book_id, "character", "char-1") == []
     assert postgres_store.get_plan(book_id, 2) is None
     assert postgres_store.get_latest_skeleton(book_id, 2) is None
     assert postgres_store.get_scene_draft(book_id, 2, 1) is None

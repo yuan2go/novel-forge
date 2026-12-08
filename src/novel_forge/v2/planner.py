@@ -60,7 +60,11 @@ def _render_user(template: str, context: PlanningContext, schema: str) -> str:
         "open_hooks": _model_list(context.open_hooks),
         "recent_conflict_tags": context.ledger.recent_conflict_tags,
         "recent_tactics": context.ledger.recent_tactics,
-        **prop_ownership(context.ledger),
+        **(
+            prop_ownership(context.ledger)
+            if context.continuity_slice is None
+            else context.continuity_slice
+        ),
     }
     if context.blueprint_slice is not None:
         ledger["frozen_blueprint"] = context.blueprint_slice

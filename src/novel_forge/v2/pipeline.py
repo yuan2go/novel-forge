@@ -512,7 +512,10 @@ class ChapterPipeline:
                 final_check=skeleton is not None,
             )
         critical = [
-            issue for issue in issues if issue.severity == "critical_continuity"
+            issue
+            for issue in issues
+            if issue.severity == "critical_continuity"
+            and issue.category != "pov_boundary"
         ]
         repair_attempted = repair is not None and bool(
             repair.auto_patched_scenes or repair.warnings
@@ -566,8 +569,14 @@ class ChapterPipeline:
                 )
         boundary_issues = chapter_boundary_replays(drafts)
         editorial_issues = [*boundary_issues]
-        if skeleton is not None or repair is None or not repair.auto_patched_scenes:
-            editorial_issues.extend(issues)
+        editorial_issues.extend(
+            issue
+            for issue in issues
+            if issue.category == "pov_boundary"
+            or skeleton is not None
+            or repair is None
+            or not repair.auto_patched_scenes
+        )
         if repair is not None:
             editorial_issues.extend(repair.warnings)
         warnings = [issue for issue in editorial_issues if issue.severity != "info"]

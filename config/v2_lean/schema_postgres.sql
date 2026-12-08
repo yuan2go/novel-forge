@@ -85,6 +85,21 @@ CREATE TABLE IF NOT EXISTS "novel_forge_v2".volume_arc_freezes (
     PRIMARY KEY (book_id, volume_no, freeze_id)
 );
 
+CREATE TABLE IF NOT EXISTS "novel_forge_v2".entity_event_index (
+    book_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    chapter_no INT NOT NULL,
+    entity_name TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    state_snapshot_json JSONB NOT NULL,
+    prose_excerpt TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (book_id, entity_type, entity_id, chapter_no)
+);
+CREATE INDEX IF NOT EXISTS idx_v2_entity_event_lookup
+    ON "novel_forge_v2".entity_event_index (book_id, entity_type, entity_id, chapter_no DESC);
+
 ALTER TABLE "novel_forge_v2".ledger_snapshots
     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE "novel_forge_v2".chapter_plans

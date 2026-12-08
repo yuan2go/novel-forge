@@ -33,6 +33,8 @@ def skeleton_alignment_errors(
                 errors.append(f"scenes[{index}].{field}：必须匹配场景规划。")
         if set(scene.cast_ids) != set(card.cast_ids):
             errors.append(f"scenes[{index}].cast_ids：必须匹配场景规划。")
+        if scene.pov_char_id is not None and scene.pov_char_id != card.pov_char_id:
+            errors.append(f"scenes[{index}].pov_char_id：必须采用场景规划锁定的视角。")
     return errors
 
 
@@ -83,6 +85,11 @@ class SkeletonBuilder:
         constraints = self._assembler.build_auditor_slice(
             context.ledger, chapter_no, plan
         )
+        scene_context = self._assembler.build_skeleton_context(
+            book_id, chapter_no, plan
+        )
+        if constraints:
+            constraints.pop("分场视角约束", None)
         schema = json.dumps(ChapterSkeleton.model_json_schema(), ensure_ascii=False)
         system, user = render_prompt(
             self._prompts_dir,
@@ -99,13 +106,20 @@ class SkeletonBuilder:
                     "info_gaps": [
                         item.model_dump(mode="json")
                         for item in context.active_info_gaps
+                        if not any(
+                            scene.pov_char_id is not None for scene in plan.scenes
+                        )
                     ],
                 },
                 ensure_ascii=False,
             ),
             previous_tail=context.previous_chapter_tail,
             blueprint=json.dumps(
-                {**(context.blueprint_slice or {}), **(constraints or {})},
+                {
+                    **(context.blueprint_slice or {}),
+                    **(constraints or {}),
+                    **({"分场连续性约束": scene_context} if scene_context else {}),
+                },
                 ensure_ascii=False,
             ),
             schema=schema,
@@ -170,6 +184,14 @@ class SkeletonBuilder:
     ) -> ChapterSkeleton:
         if self._store.get_latest_plan(book_id, plan.chapter_no) != plan:
             raise SceneDraftConflictError("骨架生成所用的章规划已变化。")
+        skeleton = skeleton.model_copy(
+            update={
+                "scenes": [
+                    scene.model_copy(update={"pov_char_id": card.pov_char_id})
+                    for scene, card in zip(skeleton.scenes, plan.scenes, strict=True)
+                ]
+            }
+        )
         version = self._store.save_skeleton(
             book_id, plan.chapter_no, skeleton, expected_version=expected_version
         )
@@ -198,7 +220,8 @@ class SkeletonBuilder:
         )
         revised = original
         if auto_revise and any(
-            issue.severity != "info" and issue.category != "audit_unavailable"
+            issue.severity != "info"
+            and issue.category not in {"audit_unavailable", "pov_boundary"}
             for issue in issues
         ):
             stage = "skeleton_revision"
@@ -272,6 +295,7 @@ class SkeletonBuilder:
             issues = [
                 finding.model_copy(update={"severity": "warn"})
                 if finding.severity == "critical_continuity"
+                and finding.category != "pov_boundary"
                 else finding
                 for finding in issues
             ]

@@ -1,8 +1,10 @@
 # V2.5+C author quickstart
 
 The `novel-forge-v2` CLI owns a standalone narrative ledger in the
-`novel_forge_v2` PostgreSQL schema. The CLI creates its eight tables idempotently
-on first use. The Authority migration registry serves the Legacy V1 workflow.
+`novel_forge_v2` PostgreSQL schema. The CLI creates its nine tables idempotently
+on first use. Committed chapters index entity history for targeted recall.
+Blueprints can seed genre-specific clocks, progression, factions and payoff
+debts. The Authority migration registry serves the Legacy V1 workflow.
 
 ## Prepare your environment
 
