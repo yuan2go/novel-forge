@@ -48,6 +48,19 @@ def test_fog_excludes_objective_truth_and_private_knowledge(tide_blueprint, make
         seq=1,
     )
     assert WorldEngine.apply_event(state, mislead) == []
+    prior = make_event(
+        "PLANT_LATENT_CLUE",
+        {
+            "clue_id": "secret-rubbing",
+            "fact_id": "GT-03",
+            "surface_desc": "拓痕",
+            "holder_id": "CHAR-01",
+        },
+        chapter=chapter - 1,
+        seq=0,
+    )
+    assert not WorldEngine.apply_event(state, prior)
+    secret.payload["evidence_clue_id"] = "secret-rubbing"
     assert WorldEngine.apply_event(state, secret) == []
     private_report = "舵手以为旧册已经冲走"
     private_belief = make_event(
@@ -72,6 +85,7 @@ def test_fog_excludes_objective_truth_and_private_knowledge(tide_blueprint, make
         chapter=chapter,
         seq=2,
         observable_tell="门槛残留灰盐",
+        observer_ids=["CHAR-03"],
         origin="OFF_SCREEN_DAEMON",
     )
     leaked = make_event(
@@ -93,6 +107,7 @@ def test_fog_excludes_objective_truth_and_private_knowledge(tide_blueprint, make
         chapter=chapter,
         seq=4,
         observable_tell="盐帮收回航旗",
+        visibility_scope="PUBLIC",
     )
     later = make_event(
         "ADVANCE_CLOCK",
@@ -197,6 +212,8 @@ def test_100_chapters_wakes_char_old_and_seal_without_naming_them(make_event, an
             ),
         ],
     )
+    for committed in chapters[:84]:
+        committed.lifecycle = "RENDERED_PROSE"
     ast = VolumeAST(book_id=book, volume_no=1, chapters=chapters)
     store = InMemoryVNextStore()
     store.save_volume_compilation(ast)

@@ -136,6 +136,16 @@ def test_volume_compiles_daemon_patch_lock_v2_render_export(
         )
         for number in range(1, 5)
     ]
+    from novel_forge.vnext.models import CollisionOutcome
+
+    omitted_collision = chapters[2].model_copy(deep=True)
+    chapters[2].resolved_collisions = [
+        CollisionOutcome(
+            collision_id="collision:dm:salt-rival:ch2_to_3:a1",
+            status="EXECUTED",
+            scene_nos=[1],
+        )
+    ]
     broken = chapters[0].model_copy(deep=True)
     broken.scenes[0].events = [wrong]
     seed = make_event(
@@ -158,7 +168,9 @@ def test_volume_compiles_daemon_patch_lock_v2_render_export(
                 for label in ("代价", "反转", "层差")
             ],
             "vnext_pass0_select": ['{"selected_index":1,"reason":"兑现清晰"}'],
-            "vnext_pass1_chapter_ir": [_json(broken), *map(_json, chapters)],
+            "vnext_pass1_chapter_ir": list(
+                map(_json, [broken, *chapters[:2], omitted_collision, *chapters[2:]])
+            ),
             "vnext_daemon": [
                 json.dumps(
                     {
@@ -240,9 +252,10 @@ def test_volume_compiles_daemon_patch_lock_v2_render_export(
         for event in compiled.volume_ast.chapters[0].ordered_events()
     )
     calls = [call[1] for call in fake.calls if call[-1] == "vnext_pass1_chapter_ir"]
-    assert len(calls) == 5 and "PROP_OWNERSHIP_CONFLICT" in calls[1]
+    assert len(calls) == 6 and "PROP_OWNERSHIP_CONFLICT" in calls[1]
     assert "当着主角扣下盐驳" in calls[3]
-    ch4_payload = json.JSONDecoder().raw_decode(calls[4][calls[4].index("{") :])[0]
+    assert "UNRESOLVED_DAEMON_COLLISION" in calls[4]
+    ch4_payload = json.JSONDecoder().raw_decode(calls[5][calls[5].index("{") :])[0]
     wakeups = {row["entity_id"]: row for row in ch4_payload["wakeup_candidates"]}
     assert wakeups["longline:dormant-clue"]["path"] == [
         "北港",
@@ -277,10 +290,10 @@ def test_volume_compiles_daemon_patch_lock_v2_render_export(
         in story.get_latest_skeleton(book, 1).scenes[0].physical_blocking
     )
     pairs = [
-        SkeletonProsePair.model_validate_json(line)
-        for line in (workspace / book / "training_pairs.jsonl")
-        .read_bytes()
-        .splitlines()
+        SkeletonProsePair.model_validate_json(path.read_bytes())
+        for path in sorted(
+            (workspace / book / "training_shards" / "vol01").glob("*.json")
+        )
     ]
     assert [(pair.chapter_no, pair.scene_no) for pair in pairs] == [
         (ch, sc) for ch in (1, 2) for sc in (1, 2, 3)
@@ -436,7 +449,9 @@ def test_covert_turn_executes_once_as_unscoped_event_and_reaches_the_writer(
     )
     assert final.clock.elapsed_days == world.clock.elapsed_days + 1
     assert ast.chapters[1].events == []
-    assert len([call for call in fake.calls if call[-1] == "vnext_pass1_chapter_ir"]) == 3
+    assert (
+        len([call for call in fake.calls if call[-1] == "vnext_pass1_chapter_ir"]) == 3
+    )
     assert director.pending_daemon_moves == []
     assert len([call for call in fake.calls if call[-1] == "vnext_daemon"]) == 1
     assert (
@@ -449,3 +464,31 @@ def test_covert_turn_executes_once_as_unscoped_event_and_reaches_the_writer(
         .scenes[0]
         .physical_blocking
     )
+
+
+def test_resume_rebuild_and_training_cli_flags(tmp_path, monkeypatch):
+    from novel_forge.vnext import cli
+
+    parser = cli.make_parser()
+    assert parser.parse_args(
+        ["compile-volume", "book", "--volume", "2", "--resume"]
+    ).resume
+    assert parser.parse_args(
+        ["render", "book", "--volume", "2", "--rebuild-exports"]
+    ).rebuild_exports
+    monkeypatch.delenv("NOVEL_FORGE_DATABASE_URL", raising=False)
+    output = tmp_path / "pairs.jsonl"
+    assert (
+        cli.main(
+            [
+                "--workspace",
+                str(tmp_path),
+                "export-training",
+                "book",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert output.read_bytes() == b""

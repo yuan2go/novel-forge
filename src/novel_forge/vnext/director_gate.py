@@ -23,12 +23,20 @@ from .models import (
     WorldState,
     canonical_sha256,
 )
+from .checkpoints import (
+    artifact_has_final_text_hash,
+    chapter_ir_digest,
+    final_text_hash,
+)
+from .commit_coordinator import locked_artifact_reader
 from .storage import VNextStore
+from .preflight import PreflightReport, PreflightRejectedError, run_prelock_preflight
 from .volume_diagnostics import VolumeDiagnosticReport
 from .world_engine import ImmutableChapterError, WorldReplayEngine
 
 if TYPE_CHECKING:
     from novel_forge.v2.models import BookBlueprint
+    from novel_forge.v2.storage import StoryStore
 
 
 class LockRejectedError(ValueError):
@@ -42,6 +50,7 @@ class LockResult(Contract):
     volume_ast: VolumeAST
     replay_report: ReplayReport
     locked_chapters: list[int]
+    preflight: PreflightReport | None = None
     ast_sha256: str
 
 
@@ -351,6 +360,10 @@ def lock_chapters(
     chapter_nos: list[int] | None = None,
     sliding_lock_count: int | None = None,
     blueprint: "BookBlueprint | None" = None,
+    *,
+    pre_audit: bool = False,
+    story_store=None,
+    llm=None,
 ) -> LockResult:
     replay = WorldReplayEngine.replay_volume(base_state, volume_ast, blueprint)
     if not replay.is_clean:
@@ -363,6 +376,19 @@ def lock_chapters(
             locked_chapters=[],
             ast_sha256=canonical_sha256(volume_ast.model_dump(mode="json")),
         )
+    preflight = run_prelock_preflight(
+        volume_ast,
+        base_state,
+        blueprint,
+        targets,
+        pre_audit=pre_audit,
+        store=store,
+        story_store=story_store,
+        llm=llm,
+        replay_report=replay,
+    )
+    if preflight.status != "PASS":
+        raise PreflightRejectedError(preflight)
     target_set = set(targets)
     trial = volume_ast.model_copy(deep=True)
     trial.ast_revision += 1
@@ -383,12 +409,20 @@ def lock_chapters(
         volume_ast=trial,
         replay_report=replay,
         locked_chapters=targets,
+        preflight=preflight,
         ast_sha256=digest,
     )
 
 
+class ChapterNotPublishedReadyError(ImmutableChapterError):
+    """The chapter's render commit has not been proven."""
+
+
 def freeze_published_chapters(
-    volume_ast: VolumeAST, store: VNextStore, chapter_nos: Iterable[int]
+    volume_ast: VolumeAST,
+    store: VNextStore,
+    chapter_nos: Iterable[int],
+    story_store: "StoryStore | None" = None,
 ) -> VolumeAST:
     targets = set(chapter_nos)
     if not targets:
@@ -396,21 +430,77 @@ def freeze_published_chapters(
     trial = volume_ast.model_copy(deep=True)
     chapters = {chapter.chapter_no: chapter for chapter in trial.chapters}
     if not targets <= chapters.keys():
-        raise ValueError(f"unknown chapters: {sorted(targets - chapters.keys())}")
-    for number in sorted(targets):
-        chapter = chapters[number]
-        if chapter.lifecycle not in {"LOCKED_IR", "RENDERED_PROSE"}:
-            raise ImmutableChapterError(
-                f"chapter {number} cannot publish from {chapter.lifecycle}"
-            )
-        chapter.lifecycle = "PUBLISHED_FROZEN"
+        raise ChapterNotPublishedReadyError(
+            f"missing chapters: {sorted(targets - chapters.keys())}"
+        )
     trial.ast_revision += 1
     trial.status = (
         "PARTIALLY_LOCKED"
         if any(chapter.lifecycle in EDITABLE_LIFECYCLES for chapter in trial.chapters)
         else "LOCKED"
     )
-    with store.compilation_transaction(volume_ast):
+    for number in sorted(targets):
+        lifecycle = chapters[number].lifecycle
+        if lifecycle not in {"RENDERED_PROSE", "PUBLISHED_FROZEN"}:
+            raise ChapterNotPublishedReadyError(
+                f"chapter {number}: cannot publish from {lifecycle}, requires RENDERED_PROSE"
+            )
+    if story_store is None:
+        raise ChapterNotPublishedReadyError(
+            f"chapters {sorted(targets)}: missing V2 commit evidence"
+        )
+    with (
+        locked_artifact_reader(
+            store, story_store, trial.book_id, trial.volume_no
+        ) as read_artifact,
+        store.compilation_transaction(volume_ast),
+    ):
+        for number in sorted(targets):
+            artifact = read_artifact(number)
+            if (
+                artifact is None
+                or artifact.status != "committed"
+                or not (artifact.polished_prose or "").strip()
+            ):
+                raise ChapterNotPublishedReadyError(
+                    f"chapter {number}: missing committed V2 final prose"
+                )
+            manifest = trial.roadmap.get("commit_manifest", {}).get(str(number))
+            if not isinstance(manifest, dict):
+                raise ChapterNotPublishedReadyError(
+                    f"chapter {number}: missing commit manifest"
+                )
+            receipt = store.get_checkpoint(
+                trial.book_id, trial.volume_no, "pass4_commit", str(number)
+            )
+            if receipt is None or receipt.status != "COMPLETED":
+                raise ChapterNotPublishedReadyError(
+                    f"chapter {number}: missing completed commit checkpoint"
+                )
+            checks = {
+                "manifest hash": receipt.payload_refs_json.get("manifest_digest")
+                == canonical_sha256(manifest),
+                "input digest": receipt.input_digest == manifest.get("input_digest"),
+                "locked IR digest": manifest.get("chapter_ir_digest")
+                == chapter_ir_digest(chapters[number]),
+                "V2 final text hash": artifact_has_final_text_hash(artifact),
+                "manifest final text hash": receipt.output_digest
+                == manifest.get("final_text_hash")
+                == final_text_hash(artifact.polished_prose),
+                "rendered prose mirror": trial.roadmap.get("rendered_chapters", {}).get(
+                    str(number)
+                )
+                == canonical_sha256(artifact.polished_prose),
+            }
+            missing = [name for name, verified in checks.items() if not verified]
+            if missing:
+                raise ChapterNotPublishedReadyError(
+                    f"chapter {number}: inconsistent {', '.join(missing)}"
+                )
+        if all(chapters[n].lifecycle == "PUBLISHED_FROZEN" for n in targets):
+            return volume_ast
+        for number in targets:
+            chapters[number].lifecycle = "PUBLISHED_FROZEN"
         replay = store.get_volume_replay_report(
             volume_ast.book_id, volume_ast.volume_no, volume_ast.ast_revision
         )

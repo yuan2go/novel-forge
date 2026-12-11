@@ -7,7 +7,13 @@ from .daemon_runtime import (
     derive_default_daemons,
     select_triggered_daemons,
 )
-from .lowering import chapter_ir_to_v2_plan_and_skeleton, world_state_to_v2_ledger
+from .lowering import (
+    chapter_ir_to_v2_plan_and_skeleton,
+    derive_v2_entity_events,
+    world_state_to_v2_ledger,
+)
+from .preflight import PreflightReport, PreflightRejectedError, run_prelock_preflight
+from .volume_context import VolumeContext, build_volume_context
 from .reconciler import LLMChapterReconciler
 from .rendering import ChapterNotLockedError, Pass4RenderReport
 from .volume_compiler import (
@@ -22,6 +28,7 @@ from .blueprint_bridge import (
 from .memory_wakeup import GraphWakeupEngine
 from .director_gate import (
     DirectorGate,
+    ChapterNotPublishedReadyError,
     LockRejectedError,
     LockResult,
     export_director_review,
@@ -35,6 +42,7 @@ from .models import (
     ActorStatus,
     ArbitrationDecision,
     ArbitrationStatus,
+    AutoTravelRecord,
     BackPatchAttemptResult,
     BackPatchBatchReport,
     BackPatchDirective,
@@ -46,6 +54,7 @@ from .models import (
     ChapterBeatSpec,
     ChapterLifecycle,
     ChapterSnapshotMeta,
+    CollisionOutcome,
     DaemonMoveProposal,
     DaemonProfile,
     DaemonTurnRecord,
@@ -84,7 +93,11 @@ from .storage import (
     RevisionConflictError,
     VNextStore,
 )
-from .training_archive import SkeletonProsePair, append_skeleton_prose_pair
+from .training_archive import (
+    SkeletonProsePair,
+    append_skeleton_prose_pair,
+    export_training_pairs_jsonl,
+)
 from .world_engine import (
     FogOfWarProjector,
     ImmutableChapterError,
@@ -105,9 +118,11 @@ from .volume_diagnostics import (
 __all__ = [
     "ArbitrationDecision",
     "ArbitrationStatus",
+    "AutoTravelRecord",
     "ChapterBeatSpec",
     "ChapterCompilationError",
     "ChapterNotLockedError",
+    "ChapterNotPublishedReadyError",
     "DaemonArbitrator",
     "DaemonRuntime",
     "DaemonTurnRecord",
@@ -115,8 +130,15 @@ __all__ = [
     "DaemonVisibility",
     "LLMChapterReconciler",
     "Pass4RenderReport",
+    "PreflightReport",
+    "PreflightRejectedError",
+    "run_prelock_preflight",
     "VolumeCompiler",
     "VolumeCompileSummary",
+    "VolumeContext",
+    "build_volume_context",
+    "derive_v2_entity_events",
+    "export_training_pairs_jsonl",
     "VolumeRoadmap",
     "chapter_ir_to_v2_plan_and_skeleton",
     "derive_default_daemons",
@@ -137,6 +159,7 @@ __all__ = [
     "ChapterLifecycle",
     "ChapterReconciler",
     "ChapterSnapshotMeta",
+    "CollisionOutcome",
     "DaemonMoveProposal",
     "DaemonProfile",
     "DiagnosticCode",
